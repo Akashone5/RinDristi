@@ -1,4 +1,4 @@
-const CACHE_NAME = 'rindristi-fairlend-v4';
+const CACHE_NAME = 'rindristi-fairlend-v5';
 const PRECACHE_URLS = [
   '/',
   '/index.html',

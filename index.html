@@ -12,20 +12,20 @@
   <meta name="apple-mobile-web-app-title" content="RinDristi AI">
   <meta name="application-name" content="RinDristi FairLend AI">
   <meta name="msapplication-TileColor" content="#064E3B">
-  <link rel="canonical" href="https://meridian-fairlend-production.up.railway.app/">
+  <link rel="canonical" href="https://rindristi-fairlend-production.up.railway.app/">
   <meta property="og:title" content="RinDristi FairLend AI • Explainable Loan Decision System">
   <meta property="og:description" content="Mission Bharat Digital Lending Portal with automated underwriting, transparent SHAP factor breakdowns, and RBI fair lending compliance.">
   <meta property="og:type" content="website">
-  <meta property="og:url" content="https://meridian-fairlend-production.up.railway.app/">
+  <meta property="og:url" content="https://rindristi-fairlend-production.up.railway.app/">
   <meta property="og:site_name" content="RinDristi FairLend AI">
-  <meta property="og:image" content="https://meridian-fairlend-production.up.railway.app/icons/og-share.png">
+  <meta property="og:image" content="https://rindristi-fairlend-production.up.railway.app/icons/og-share.png">
   <meta property="og:image:width" content="1200">
   <meta property="og:image:height" content="630">
   <meta property="og:image:alt" content="RinDristi FairLend AI Mission Bharat — Explainable Retail Lending Portal">
   <meta name="twitter:card" content="summary_large_image">
   <meta name="twitter:title" content="RinDristi FairLend AI • Explainable Loan Decision System">
   <meta name="twitter:description" content="Mission Bharat Digital Lending Portal with automated underwriting, transparent SHAP factor breakdowns, and RBI fair lending compliance.">
-  <meta name="twitter:image" content="https://meridian-fairlend-production.up.railway.app/icons/og-share.png">
+  <meta name="twitter:image" content="https://rindristi-fairlend-production.up.railway.app/icons/og-share.png">
   <link rel="manifest" href="/manifest.webmanifest">
   <link rel="apple-touch-icon" sizes="180x180" href="/icons/apple-touch-icon.png">
   <link rel="icon" type="image/png" sizes="32x32" href="/icons/favicon-32x32.png">
@@ -2396,6 +2396,53 @@
               <span>📥</span> <span data-i18n="btn_export_csv">Export to Excel / CSV</span>
             </button>
           </div>
+        </div>
+
+        <div id="officer-user-management-card" class="settings-users-card">
+          <div class="settings-users-head">
+            <div>
+              <div class="settings-users-title"><span>👥</span> <span data-i18n="settings_users_title">User Account Management</span> <span id="officer-users-count-badge" class="badge badge-info" style="margin-left: 4px;">0</span></div>
+              <div class="settings-section-desc" data-i18n="settings_users_desc">View registered Applicant &amp; Loan Officer accounts, provision new users, or remove inactive accounts.</div>
+            </div>
+            <button id="btn-refresh-users-list" type="button" class="btn btn-outline settings-mini-btn" onclick="loadOfficerUsersList(true)">
+              <span>🔄</span> <span data-i18n="settings_users_btn_refresh">Refresh Accounts</span>
+            </button>
+          </div>
+
+          <div id="officer-users-alert" class="auth-alert" style="display: none; margin-bottom: 0.65rem;"></div>
+
+          <div class="settings-users-add-grid">
+            <div class="form-group">
+              <label class="form-label" for="off-add-user-name" data-i18n="settings_users_lbl_name">Full Name *</label>
+              <input type="text" id="off-add-user-name" class="form-control" autocomplete="off" placeholder="e.g. Priya Verma" data-i18n-placeholder="settings_users_ph_name">
+            </div>
+            <div class="form-group">
+              <label class="form-label" for="off-add-user-email" data-i18n="settings_users_lbl_email">Email Address *</label>
+              <input type="email" id="off-add-user-email" class="form-control" autocomplete="off" placeholder="user@rindristi.in" data-i18n-placeholder="settings_users_ph_email">
+            </div>
+            <div class="form-group">
+              <label class="form-label" for="off-add-user-phone" data-i18n="settings_users_lbl_phone">Phone Number</label>
+              <input type="tel" id="off-add-user-phone" class="form-control" autocomplete="off" placeholder="10-digit mobile" data-i18n-placeholder="settings_users_ph_phone">
+            </div>
+            <div class="form-group">
+              <label class="form-label" for="off-add-user-role" data-i18n="settings_users_lbl_role">Portal Role *</label>
+              <select id="off-add-user-role" class="form-control">
+                <option value="applicant" data-i18n="settings_users_role_applicant">Applicant</option>
+                <option value="officer" data-i18n="settings_users_role_officer">Loan Officer</option>
+              </select>
+            </div>
+            <div class="form-group">
+              <label class="form-label" for="off-add-user-password" data-i18n="settings_users_lbl_pwd">Initial Password (min 8 chars) *</label>
+              <input type="password" id="off-add-user-password" class="form-control" autocomplete="new-password" placeholder="••••••••" data-i18n-placeholder="settings_users_ph_pwd">
+            </div>
+            <div class="form-group" style="display: flex; align-items: flex-end;">
+              <button id="btn-off-create-user" type="button" class="btn btn-primary settings-mini-btn" style="width: 100%; height: 38px;" onclick="createUserAccountFromSettings()">
+                <span>➕</span> <span data-i18n="settings_users_btn_add">Add User Account</span>
+              </button>
+            </div>
+          </div>
+
+          <div id="officer-users-list-container" class="settings-users-list"></div>
         </div>
       </div>
 

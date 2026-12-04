@@ -1659,7 +1659,7 @@ function syncDocumentSeoAndBreadcrumbs(explicitSlug = null) {
 
   const origin = (window.location && window.location.origin && window.location.origin.startsWith('http'))
     ? window.location.origin
-    : 'https://meridian-fairlend-production.up.railway.app';
+    : 'https://rindristi-fairlend-production.up.railway.app';
   const canonicalUrl = `${origin}${activeSlug === '/' ? '/' : activeSlug}`;
 
   setMetaAttr('meta[name="description"]', 'content', meta.desc);
@@ -3033,6 +3033,21 @@ const I18N = {
     settings_btn_toggle_site: "Toggle Online / Offline",
     settings_admin_tools_lbl: "Institutional Tools:",
     settings_btn_api_hub: "FastAPI Connection Hub",
+    settings_users_title: "User Account Management",
+    settings_users_desc: "View registered Applicant & Loan Officer accounts, provision new users, or remove inactive accounts.",
+    settings_users_btn_refresh: "Refresh Accounts",
+    settings_users_lbl_name: "Full Name *",
+    settings_users_ph_name: "e.g. Priya Verma",
+    settings_users_lbl_email: "Email Address *",
+    settings_users_ph_email: "user@rindristi.in",
+    settings_users_lbl_phone: "Phone Number",
+    settings_users_ph_phone: "10-digit mobile",
+    settings_users_lbl_role: "Portal Role *",
+    settings_users_role_applicant: "Applicant",
+    settings_users_role_officer: "Loan Officer",
+    settings_users_lbl_pwd: "Initial Password (min 8 chars) *",
+    settings_users_ph_pwd: "••••••••",
+    settings_users_btn_add: "Add User Account",
     settings_sec_sync: "Live Cloud Sync & Background Refresh",
     settings_sec_sync_desc: "Control how frequently portal availability and cloud connection health refresh automatically.",
     settings_lbl_sync_freq: "Background Refresh Cadence",
@@ -3641,6 +3656,21 @@ const I18N = {
     settings_btn_toggle_site: "ऑनलाइन / ऑफ़लाइन बदलें",
     settings_admin_tools_lbl: "संस्थागत उपकरण:",
     settings_btn_api_hub: "FastAPI कनेक्शन हब",
+    settings_users_title: "उपयोगकर्ता खाता प्रबंधन",
+    settings_users_desc: "पंजीकृत आवेदक एवं ऋण अधिकारी खाते देखें, नए उपयोगकर्ता जोड़ें या निष्क्रिय खाते हटाएं।",
+    settings_users_btn_refresh: "खाते रिफ्रेश करें",
+    settings_users_lbl_name: "पूरा नाम *",
+    settings_users_ph_name: "जैसे प्रिया वर्मा",
+    settings_users_lbl_email: "ईमेल पता *",
+    settings_users_ph_email: "user@rindristi.in",
+    settings_users_lbl_phone: "फ़ोन नंबर",
+    settings_users_ph_phone: "10-अंकीय मोबाइल नंबर",
+    settings_users_lbl_role: "पोर्टल भूमिका *",
+    settings_users_role_applicant: "आवेदक (Applicant)",
+    settings_users_role_officer: "ऋण अधिकारी (Officer)",
+    settings_users_lbl_pwd: "प्रारंभिक पासवर्ड (न्यूनतम 8 अक्षर) *",
+    settings_users_ph_pwd: "••••••••",
+    settings_users_btn_add: "नया खाता जोड़ें",
     settings_sec_sync: "लाइव क्लाउड सिंक एवं पृष्ठभूमि रिफ्रेश",
     settings_sec_sync_desc: "पोर्टल स्थिति और सर्वर कनेक्शन जांचने का समय अंतराल चुनें।",
     settings_lbl_sync_freq: "स्वतः रिफ्रेश अंतराल",
@@ -7473,6 +7503,11 @@ window.openSettingsModal = function() {
   if (appSection) appSection.style.display = isOfficer ? 'none' : 'block';
   if (offSection) offSection.style.display = isOfficer ? 'block' : 'none';
 
+  if (isOfficer) {
+    setOfficerUsersAlert('', false);
+    window.loadOfficerUsersList(false);
+  }
+
   syncSettingsModalFields(draftUserSettings);
   updateSettingsModalStatusUI();
   modal.style.display = 'flex';
@@ -7583,6 +7618,233 @@ window.refreshConnectionFromSettings = async function() {
   await checkBackendConnection(true);
   await window.checkSiteAvailability(true);
   updateSettingsModalStatusUI();
+};
+
+function setOfficerUsersAlert(msg = '', isError = false) {
+  const el = document.getElementById('officer-users-alert');
+  if (!el) return;
+  if (!msg) {
+    el.style.display = 'none';
+    el.innerText = '';
+    return;
+  }
+  el.className = isError ? 'auth-alert auth-alert-error' : 'auth-alert auth-alert-success';
+  el.innerText = (isError ? '⚠️ ' : '✅ ') + msg;
+  el.style.display = 'block';
+}
+
+function renderOfficerUsersList(users = []) {
+  const container = document.getElementById('officer-users-list-container');
+  const countBadge = document.getElementById('officer-users-count-badge');
+  const hi = state.currentLang === 'hi';
+  if (countBadge) countBadge.innerText = String(users.length);
+  if (!container) return;
+
+  if (!Array.isArray(users) || users.length === 0) {
+    container.innerHTML = `<div style="padding: 0.75rem; text-align: center; font-size: 0.8rem; color: var(--text-muted);">${hi ? 'कोई पंजीकृत खाता नहीं मिला।' : 'No registered user accounts found.'}</div>`;
+    return;
+  }
+
+  const selfId = String(currentAuthUser?.id || '');
+  container.innerHTML = users.map((u) => {
+    const uid = String(u.id || '');
+    const name = String(u.full_name || u.email || 'User');
+    const email = String(u.email || '-');
+    const phone = String(u.phone || '').trim();
+    const role = String(u.role || 'applicant').toLowerCase() === 'officer' ? 'officer' : 'applicant';
+    const isSelf = Boolean(selfId && uid === selfId);
+    const initialChar = Array.from(name.trim() || 'U')[0].toUpperCase();
+    const roleLabel = role === 'officer'
+      ? (hi ? 'ऋण अधिकारी' : 'Loan Officer')
+      : (hi ? 'आवेदक' : 'Applicant');
+    const roleBadgeClass = role === 'officer' ? 'badge badge-warning' : 'badge badge-success';
+    const appCount = Number(u.application_count || 0);
+    const createdStr = String(u.created_at || '').slice(0, 10) || '-';
+    const subParts = [email];
+    if (phone) subParts.push(phone);
+    subParts.push(hi ? `आवेदन: ${appCount}` : `Loans: ${appCount}`);
+    subParts.push(createdStr);
+
+    const actionHtml = isSelf
+      ? `<span class="badge badge-info" style="font-size: 0.7rem;">${hi ? 'आप (सक्रिय)' : 'Current Account'}</span>`
+      : `<button type="button" class="btn btn-outline settings-mini-btn settings-danger-outline" data-delete-user-id="${escapeHtml(uid)}" data-delete-user-email="${escapeHtml(email)}" onclick="deleteUserAccountFromSettings(this)"><span>🗑️</span> <span>${hi ? 'हटाएं' : 'Delete'}</span></button>`;
+
+    return `<div class="settings-user-row">
+      <div class="settings-user-info">
+        <span class="settings-user-avatar">${escapeHtml(initialChar)}</span>
+        <div class="settings-user-meta">
+          <div class="settings-user-name">
+            <span>${escapeHtml(name)}</span>
+            <span class="${roleBadgeClass}" style="font-size: 0.68rem;">${escapeHtml(roleLabel)}</span>
+          </div>
+          <div class="settings-user-sub">${escapeHtml(subParts.join(' • '))}</div>
+        </div>
+      </div>
+      <div>${actionHtml}</div>
+    </div>`;
+  }).join('');
+}
+
+window.loadOfficerUsersList = async function(showToastOnDone = false) {
+  const isOfficer = currentAuthUser?.role === 'officer' || state.currentRole === 'officer';
+  if (!isOfficer) return;
+  const hi = state.currentLang === 'hi';
+  const container = document.getElementById('officer-users-list-container');
+  const refreshBtn = document.getElementById('btn-refresh-users-list');
+  if (refreshBtn) refreshBtn.disabled = true;
+  if (container && !container.innerHTML.trim()) {
+    container.innerHTML = `<div style="padding: 0.65rem; text-align: center; font-size: 0.78rem; color: var(--text-muted);">${hi ? 'खाते लोड हो रहे हैं...' : 'Loading user accounts...'}</div>`;
+  }
+
+  try {
+    const res = await fetch(`${state.apiBase}/api/auth/users`, {
+      method: 'GET',
+      headers: buildAuthHeaders()
+    });
+    const data = await res.json().catch(() => ({}));
+    if (handleApiAuthFailure(res, data)) return;
+    if (!res.ok || !data.success) {
+      setOfficerUsersAlert(data.error || (hi ? 'खातों की सूची लोड नहीं हो सकी।' : 'Failed to load user accounts.'), true);
+      return;
+    }
+    renderOfficerUsersList(Array.isArray(data.users) ? data.users : []);
+    if (showToastOnDone) {
+      window.showRinDristiToast(hi ? '✅ उपयोगकर्ता खातों की सूची ताज़ा हो गई।' : '✅ User account list refreshed.');
+    }
+  } catch (err) {
+    setOfficerUsersAlert(hi ? 'बैकएंड सर्वर से खाते लोड करने में त्रुटि हुई।' : 'Unable to reach server while loading user accounts.', true);
+  } finally {
+    if (refreshBtn) refreshBtn.disabled = false;
+  }
+};
+
+window.createUserAccountFromSettings = async function() {
+  const isOfficer = currentAuthUser?.role === 'officer' || state.currentRole === 'officer';
+  if (!isOfficer) return;
+  const hi = state.currentLang === 'hi';
+  const nameEl = document.getElementById('off-add-user-name');
+  const emailEl = document.getElementById('off-add-user-email');
+  const phoneEl = document.getElementById('off-add-user-phone');
+  const roleEl = document.getElementById('off-add-user-role');
+  const pwdEl = document.getElementById('off-add-user-password');
+  const createBtn = document.getElementById('btn-off-create-user');
+
+  const fullName = String(nameEl?.value || '').trim();
+  const email = String(emailEl?.value || '').trim().toLowerCase();
+  const phone = String(phoneEl?.value || '').trim();
+  const role = String(roleEl?.value || 'applicant').trim().toLowerCase();
+  const password = String(pwdEl?.value || '').trim();
+
+  if (fullName.length < 2) {
+    const msg = hi ? 'कृपया कम से कम 2 अक्षरों का पूरा नाम दर्ज करें।' : 'Full Name must be at least 2 characters.';
+    setOfficerUsersAlert(msg, true);
+    nameEl?.focus();
+    return;
+  }
+  if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
+    const msg = hi ? 'कृपया वैध ईमेल पता दर्ज करें।' : 'Please enter a valid email address.';
+    setOfficerUsersAlert(msg, true);
+    emailEl?.focus();
+    return;
+  }
+  if (password.length < 8) {
+    const msg = hi ? 'पासवर्ड कम से कम 8 अक्षरों का होना चाहिए।' : 'Password must be at least 8 characters.';
+    setOfficerUsersAlert(msg, true);
+    pwdEl?.focus();
+    return;
+  }
+
+  const prevHtml = createBtn ? createBtn.innerHTML : '';
+  if (createBtn) {
+    createBtn.disabled = true;
+    createBtn.innerHTML = `<span>⏳</span> ${hi ? 'बनाया जा रहा है...' : 'Creating...'}`;
+  }
+
+  try {
+    const res = await fetch(`${state.apiBase}/api/auth/users`, {
+      method: 'POST',
+      headers: buildAuthHeaders({ 'Content-Type': 'application/json' }),
+      body: JSON.stringify({ full_name: fullName, email, phone, role, password })
+    });
+    const data = await res.json().catch(() => ({}));
+    if (handleApiAuthFailure(res, data)) return;
+    if (!res.ok || !data.success) {
+      setOfficerUsersAlert(data.error || (hi ? 'उपयोगकर्ता खाता नहीं बन सका।' : 'Failed to create user account.'), true);
+      return;
+    }
+
+    if (nameEl) nameEl.value = '';
+    if (emailEl) emailEl.value = '';
+    if (phoneEl) phoneEl.value = '';
+    if (pwdEl) pwdEl.value = '';
+    const okMsg = hi
+      ? `नया खाता (${email}) सफलतापूर्वक जोड़ा गया।`
+      : `Account '${email}' created successfully.`;
+    setOfficerUsersAlert(okMsg, false);
+    window.showRinDristiToast(`✅ ${okMsg}`);
+    await window.loadOfficerUsersList(false);
+    await fetchAuditLogs();
+  } catch (err) {
+    setOfficerUsersAlert(hi ? 'खाता बनाते समय सर्वर से संपर्क नहीं हो सका।' : 'Unable to reach backend server while creating account.', true);
+  } finally {
+    if (createBtn) {
+      createBtn.disabled = false;
+      createBtn.innerHTML = prevHtml;
+    }
+  }
+};
+
+window.deleteUserAccountFromSettings = async function(btnEl) {
+  if (!btnEl) return;
+  const isOfficer = currentAuthUser?.role === 'officer' || state.currentRole === 'officer';
+  if (!isOfficer) return;
+  const hi = state.currentLang === 'hi';
+  const targetId = String(btnEl.getAttribute('data-delete-user-id') || '').trim();
+  const targetEmail = String(btnEl.getAttribute('data-delete-user-email') || '').trim();
+  if (!targetId) return;
+
+  if (btnEl.getAttribute('data-confirm-armed') !== 'true') {
+    btnEl.setAttribute('data-confirm-armed', 'true');
+    btnEl.innerHTML = `<span>⚠️</span> <span>${hi ? 'पक्का हटाएं?' : 'Confirm Delete?'}</span>`;
+    setTimeout(() => {
+      if (btnEl.isConnected && btnEl.getAttribute('data-confirm-armed') === 'true') {
+        btnEl.removeAttribute('data-confirm-armed');
+        btnEl.innerHTML = `<span>🗑️</span> <span>${hi ? 'हटाएं' : 'Delete'}</span>`;
+      }
+    }, 4500);
+    return;
+  }
+
+  btnEl.disabled = true;
+  btnEl.innerHTML = `<span>⏳</span> ${hi ? 'हटा रहे हैं...' : 'Deleting...'}`;
+  try {
+    const res = await fetch(`${state.apiBase}/api/auth/users/${encodeURIComponent(targetId)}`, {
+      method: 'DELETE',
+      headers: buildAuthHeaders()
+    });
+    const data = await res.json().catch(() => ({}));
+    if (handleApiAuthFailure(res, data)) return;
+    if (!res.ok || !data.success) {
+      setOfficerUsersAlert(data.error || (hi ? 'खाता हटाया नहीं जा सका।' : 'Failed to delete user account.'), true);
+      btnEl.disabled = false;
+      btnEl.removeAttribute('data-confirm-armed');
+      btnEl.innerHTML = `<span>🗑️</span> <span>${hi ? 'हटाएं' : 'Delete'}</span>`;
+      return;
+    }
+
+    const okMsg = hi
+      ? `खाता (${targetEmail}) सफलतापूर्वक हटाया गया।`
+      : `Account '${targetEmail}' deleted cleanly.`;
+    setOfficerUsersAlert(okMsg, false);
+    window.showRinDristiToast(`🗑️ ${okMsg}`);
+    await window.loadOfficerUsersList(false);
+    await fetchAuditLogs();
+  } catch (err) {
+    setOfficerUsersAlert(hi ? 'खाता हटाते समय सर्वर से संपर्क नहीं हो सका।' : 'Unable to reach backend server while deleting account.', true);
+    btnEl.disabled = false;
+    btnEl.removeAttribute('data-confirm-armed');
+    btnEl.innerHTML = `<span>🗑️</span> <span>${hi ? 'हटाएं' : 'Delete'}</span>`;
+  }
 };
 
 document.addEventListener('DOMContentLoaded', async () => {

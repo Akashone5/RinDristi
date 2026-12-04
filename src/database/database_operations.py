@@ -1185,6 +1185,192 @@ def update_user_profile(user_id: str, full_name: str, email: str) -> Dict[str, A
         'created_at': updated_row.get('created_at')
     }
 
+def list_user_profiles() -> List[Dict[str, Any]]:
+    with get_sqlite_conn() as conn:
+        cursor = conn.cursor()
+        cursor.execute('''
+            SELECT
+                p.id,
+                p.full_name,
+                p.email,
+                p.phone,
+                p.role,
+                p.is_verified_officer,
+                p.created_at,
+                p.updated_at,
+                (
+                    SELECT COUNT(*)
+                    FROM loan_applications la
+                    WHERE la.user_id = p.id
+                       OR la.applicant_id = p.id
+                       OR (p.role = 'applicant' AND LOWER(COALESCE(la.applicant_email, '')) = LOWER(p.email))
+                ) AS application_count
+            FROM profiles p
+            ORDER BY CASE WHEN LOWER(p.role) = 'officer' THEN 0 ELSE 1 END ASC, p.created_at DESC
+        ''')
+        results: List[Dict[str, Any]] = []
+        for row in cursor.fetchall():
+            rec = dict(row)
+            rec['is_verified_officer'] = bool(rec.get('is_verified_officer', 0))
+            rec['application_count'] = int(rec.get('application_count') or 0)
+            results.append(rec)
+        return results
+
+def admin_create_user_profile(
+    full_name: str,
+    email: str,
+    phone: str,
+    password: str,
+    role: str = 'applicant',
+    actor_id: Optional[str] = None,
+    actor_name: str = 'Loan Officer'
+) -> Dict[str, Any]:
+    clean_name = (full_name or '').strip()
+    clean_email = (email or '').strip().lower()
+    clean_phone = (phone or '').strip()
+    clean_role = (role or 'applicant').strip().lower()
+    clean_pwd = (password or '').strip()
+
+    if len(clean_name) < 2:
+        raise ValueError("Full Name must be at least 2 characters.")
+    if not validate_email_format(clean_email):
+        raise ValueError("Invalid email address format.")
+    is_strong, msg = validate_password_strength(clean_pwd)
+    if not is_strong:
+        raise ValueError(msg)
+    if clean_role not in ('applicant', 'officer'):
+        raise ValueError("Role must be either 'applicant' or 'officer'.")
+
+    with get_sqlite_conn() as conn:
+        cursor = conn.cursor()
+        cursor.execute("SELECT id FROM profiles WHERE LOWER(email) = ?", (clean_email,))
+        if cursor.fetchone():
+            raise ValueError(f"DUPLICATE_EMAIL:An account with email '{clean_email}' already exists.")
+
+    user_id = str(uuid.uuid4())
+    now_str = datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    is_verified_off = clean_role == 'officer'
+
+    sb_client = get_supabase_client()
+    if sb_client.is_configured():
+        try:
+            res = sb_client.auth_sign_up(
+                email=clean_email,
+                password=clean_pwd,
+                metadata={'full_name': clean_name, 'phone': clean_phone, 'role': clean_role}
+            )
+            if res.get('success'):
+                sb_user = (res.get('data') or {}).get('user') or {}
+                if sb_user.get('id'):
+                    user_id = sb_user['id']
+            sb_client.insert('profiles', {
+                'id': user_id,
+                'full_name': clean_name,
+                'email': clean_email,
+                'phone': clean_phone,
+                'role': clean_role,
+                'is_verified_officer': is_verified_off
+            })
+        except Exception:
+            pass
+
+    pwd_hash, salt = _hash_password(clean_pwd)
+    with get_sqlite_conn() as conn:
+        conn.execute('''
+            INSERT INTO profiles (id, full_name, email, phone, password_hash, salt, role, is_verified_officer, created_at, updated_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ''', (user_id, clean_name, clean_email, clean_phone, pwd_hash, salt, clean_role, 1 if is_verified_off else 0, now_str, now_str))
+
+    add_audit_log(
+        application_no="ACCOUNTS",
+        action="USER_ACCOUNT_CREATED",
+        notes=f"Created {clean_role} account: {clean_name} ({clean_email})",
+        remarks=f"Provisioned by Loan Officer {actor_name}",
+        officer_id=actor_id,
+        officer_name=actor_name or 'Loan Officer',
+        officer_role='officer'
+    )
+    checkpoint_db('PASSIVE')
+    return {
+        'id': user_id,
+        'full_name': clean_name,
+        'email': clean_email,
+        'phone': clean_phone,
+        'role': clean_role,
+        'is_verified_officer': is_verified_off,
+        'application_count': 0,
+        'created_at': now_str,
+        'updated_at': now_str
+    }
+
+def delete_user_profile(
+    target_user_id: str,
+    actor_user_id: Optional[str] = None,
+    actor_name: str = 'Loan Officer'
+) -> Dict[str, Any]:
+    clean_target = str(target_user_id or '').strip()
+    clean_actor = str(actor_user_id or '').strip()
+    if not clean_target:
+        raise ValueError("Target user identifier is required.")
+    if clean_actor and clean_target == clean_actor:
+        raise ValueError("SELF_DELETE:You cannot delete your own currently signed-in officer account.")
+
+    detached_apps = 0
+    with get_sqlite_conn() as conn:
+        cursor = conn.cursor()
+        cursor.execute(
+            "SELECT id, full_name, email, phone, role, is_verified_officer, created_at FROM profiles WHERE id = ?",
+            (clean_target,)
+        )
+        row = cursor.fetchone()
+        if not row:
+            raise ValueError("NOT_FOUND:User account not found.")
+        target = dict(row)
+        target_role = str(target.get('role') or 'applicant').strip().lower()
+        target_email = str(target.get('email') or '').strip().lower()
+
+        if target_role == 'officer':
+            cursor.execute("SELECT COUNT(*) FROM profiles WHERE LOWER(role) = 'officer'")
+            off_count = int(cursor.fetchone()[0] or 0)
+            if off_count <= 1:
+                raise ValueError("LAST_OFFICER:Cannot delete the last remaining Loan Officer account.")
+
+        cursor.execute("DELETE FROM user_sessions WHERE user_id = ?", (clean_target,))
+        if target_email:
+            cursor.execute("DELETE FROM email_otps WHERE LOWER(email) = ?", (target_email,))
+
+        cursor.execute('''
+            UPDATE loan_applications
+            SET user_id = NULL,
+                applicant_id = NULL,
+                applicant_email = CASE WHEN LOWER(COALESCE(applicant_email, '')) = ? THEN NULL ELSE applicant_email END
+            WHERE user_id = ? OR applicant_id = ? OR LOWER(COALESCE(applicant_email, '')) = ?
+        ''', (target_email, clean_target, clean_target, target_email))
+        detached_apps = cursor.rowcount or 0
+
+        cursor.execute("DELETE FROM profiles WHERE id = ?", (clean_target,))
+
+    add_audit_log(
+        application_no="ACCOUNTS",
+        action="USER_ACCOUNT_DELETED",
+        notes=f"Deleted {target_role} account: {target.get('full_name')} ({target_email})",
+        remarks=f"Removed by Loan Officer {actor_name}",
+        officer_id=actor_user_id,
+        officer_name=actor_name or 'Loan Officer',
+        officer_role='officer'
+    )
+    checkpoint_db('PASSIVE')
+    if detached_apps > 0:
+        sync_csv_export()
+
+    return {
+        'id': target['id'],
+        'full_name': target.get('full_name', ''),
+        'email': target_email,
+        'role': target_role,
+        'detached_applications': detached_apps
+    }
+
 def sync_csv_export():
     try:
         apps = get_all_applications(role='officer')

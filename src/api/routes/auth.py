@@ -13,6 +13,7 @@ from src.api.schemas import (
     VerifyOtpRequest,
     ResetPasswordRequest,
     ProfileUpdateRequest,
+    OfficerCreateUserRequest,
     AuthSuccessResponse,
     BaseMessageResponse
 )
@@ -751,6 +752,148 @@ async def update_profile(
         return JSONResponse(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
             content={"success": False, "error": f"Failed to update profile: {str(e)}"}
+        )
+
+def _require_verified_officer_user(
+    authorization: Optional[str],
+    x_session_token: Optional[str]
+):
+    session_token = _extract_session_token(authorization, x_session_token, None)
+    if not session_token:
+        return None, JSONResponse(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            content={"success": False, "session_expired": True, "error": "Authentication required for officer user management."}
+        )
+    verified_user = database.verify_session_token(session_token)
+    if not verified_user:
+        return None, JSONResponse(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            content={"success": False, "session_expired": True, "error": "Session expired after 10 minutes of inactivity or invalid. Please sign in again."}
+        )
+    allowed, _ = database.is_verified_officer(
+        user_id=str(verified_user.get("id") or ""),
+        user_role=str(verified_user.get("role") or "")
+    )
+    if not allowed:
+        return None, JSONResponse(
+            status_code=status.HTTP_403_FORBIDDEN,
+            content={"success": False, "error": "Forbidden: Verified Loan Officer clearance required to manage user accounts."}
+        )
+    return verified_user, None
+
+@router.get(
+    "/users",
+    summary="List all registered portal accounts (Loan Officer only)"
+)
+async def list_registered_users(
+    authorization: Optional[str] = Header(default=None, alias="Authorization"),
+    x_session_token: Optional[str] = Header(default=None, alias="X-Session-Token")
+):
+    _, err_resp = _require_verified_officer_user(authorization, x_session_token)
+    if err_resp is not None:
+        return err_resp
+    users = database.list_user_profiles()
+    return JSONResponse(
+        status_code=status.HTTP_200_OK,
+        content={"success": True, "total": len(users), "users": users}
+    )
+
+@router.post(
+    "/users",
+    summary="Create a new Applicant or Loan Officer user account (Loan Officer only)",
+    status_code=status.HTTP_201_CREATED
+)
+async def create_registered_user(
+    payload: OfficerCreateUserRequest,
+    authorization: Optional[str] = Header(default=None, alias="Authorization"),
+    x_session_token: Optional[str] = Header(default=None, alias="X-Session-Token")
+):
+    officer_user, err_resp = _require_verified_officer_user(authorization, x_session_token)
+    if err_resp is not None:
+        return err_resp
+    actor_name = str(officer_user.get("full_name") or officer_user.get("email") or "Loan Officer")
+    try:
+        created = database.admin_create_user_profile(
+            full_name=payload.full_name,
+            email=payload.email,
+            phone=payload.phone or "",
+            password=payload.password,
+            role=payload.role,
+            actor_id=str(officer_user.get("id") or ""),
+            actor_name=actor_name
+        )
+        return JSONResponse(
+            status_code=status.HTTP_201_CREATED,
+            content={
+                "success": True,
+                "message": f"User account '{created['email']}' created successfully.",
+                "user": created
+            }
+        )
+    except ValueError as val_err:
+        err_msg = str(val_err)
+        if err_msg.startswith("DUPLICATE_EMAIL:"):
+            return JSONResponse(
+                status_code=status.HTTP_409_CONFLICT,
+                content={"success": False, "error": err_msg.split(":", 1)[1]}
+            )
+        return JSONResponse(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            content={"success": False, "error": err_msg}
+        )
+    except Exception as e:
+        return JSONResponse(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            content={"success": False, "error": f"Failed to create user account: {str(e)}"}
+        )
+
+@router.delete(
+    "/users/{target_user_id}",
+    summary="Delete a portal user account (Loan Officer only)"
+)
+async def delete_registered_user(
+    target_user_id: str,
+    authorization: Optional[str] = Header(default=None, alias="Authorization"),
+    x_session_token: Optional[str] = Header(default=None, alias="X-Session-Token")
+):
+    officer_user, err_resp = _require_verified_officer_user(authorization, x_session_token)
+    if err_resp is not None:
+        return err_resp
+    actor_name = str(officer_user.get("full_name") or officer_user.get("email") or "Loan Officer")
+    try:
+        deleted = database.delete_user_profile(
+            target_user_id=target_user_id,
+            actor_user_id=str(officer_user.get("id") or ""),
+            actor_name=actor_name
+        )
+        return JSONResponse(
+            status_code=status.HTTP_200_OK,
+            content={
+                "success": True,
+                "message": f"User account '{deleted['email']}' deleted successfully.",
+                "deleted_user": deleted
+            }
+        )
+    except ValueError as val_err:
+        err_msg = str(val_err)
+        if err_msg.startswith("NOT_FOUND:"):
+            return JSONResponse(
+                status_code=status.HTTP_404_NOT_FOUND,
+                content={"success": False, "error": err_msg.split(":", 1)[1]}
+            )
+        if err_msg.startswith("SELF_DELETE:") or err_msg.startswith("LAST_OFFICER:"):
+            return JSONResponse(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                content={"success": False, "error": err_msg.split(":", 1)[1]}
+            )
+        return JSONResponse(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            content={"success": False, "error": err_msg}
+        )
+    except Exception as e:
+        return JSONResponse(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            content={"success": False, "error": f"Failed to delete user account: {str(e)}"}
         )
 
 @router.post(

@@ -375,8 +375,58 @@ def run_tests():
     assert database.verify_session_token(idle_tok) is None, "Session idle > 10 minutes must expire and return None"
     print("[OK] Test 18: 10-minute session inactivity expiry verified (600s idle timeout)")
 
+    orig_db, orig_csv = db_ops.DB_FILE, db_ops.EXPORT_CSV
+    try:
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmpdir:
+            tmp_db = os.path.join(tmpdir, "admin_users_test.db")
+            tmp_csv = os.path.join(tmpdir, "admin_users_test.csv")
+            db_ops.DB_FILE = tmp_db
+            db_ops.EXPORT_CSV = tmp_csv
+            database.init_db()
+
+            initial_users = database.list_user_profiles()
+            assert len(initial_users) >= 2
+            off_actor = next(u for u in initial_users if u['role'] == 'officer')
+
+            created_u = database.admin_create_user_profile(
+                full_name="Managed Applicant",
+                email="managed.user@example.com",
+                phone="9877665544",
+                password="Managed@123",
+                role="applicant",
+                actor_id=off_actor['id'],
+                actor_name=off_actor['full_name']
+            )
+            assert created_u['email'] == "managed.user@example.com" and created_u['role'] == 'applicant'
+            assert database.login_user("managed.user@example.com", "Managed@123").get('success') is True
+
+            after_add = database.list_user_profiles()
+            assert any(u['id'] == created_u['id'] for u in after_add)
+
+            try:
+                database.delete_user_profile(off_actor['id'], actor_user_id=off_actor['id'], actor_name=off_actor['full_name'])
+                assert False, "Self delete must be rejected"
+            except ValueError as err:
+                assert str(err).startswith("SELF_DELETE:")
+
+            try:
+                database.delete_user_profile(off_actor['id'], actor_user_id="another-officer", actor_name="System")
+                assert False, "Deleting last officer must be rejected"
+            except ValueError as err:
+                assert str(err).startswith("LAST_OFFICER:")
+
+            deleted_u = database.delete_user_profile(created_u['id'], actor_user_id=off_actor['id'], actor_name=off_actor['full_name'])
+            assert deleted_u['email'] == "managed.user@example.com"
+            assert database.get_user_profile(created_u['id']) is None
+            assert database.login_user("managed.user@example.com", "Managed@123").get('success') is False
+            db_ops.checkpoint_db("TRUNCATE")
+    finally:
+        db_ops.DB_FILE = orig_db
+        db_ops.EXPORT_CSV = orig_csv
+    print("[OK] Test 19: Officer user management (list, create, self/last-officer guard, delete) verified")
+
     print("-" * 70)
-    print("ALL 18 SYSTEM VALIDATION SUITES PASSED CLEANLY (100% OPERATIONAL)")
+    print("ALL 19 SYSTEM VALIDATION SUITES PASSED CLEANLY (100% OPERATIONAL)")
     print("=" * 70)
 
 if __name__ == '__main__':

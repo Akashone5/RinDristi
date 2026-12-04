@@ -44,6 +44,13 @@ class ProfileUpdateRequest(BaseModel):
     otp_verification_token: Optional[str] = Field(default=None, description="Verified email OTP token required when changing email")
     otp_code: Optional[str] = Field(default=None, description="Optional 6-digit email OTP code required when changing email")
 
+class OfficerCreateUserRequest(BaseModel):
+    full_name: str = Field(..., description="Full legal name of the new account holder", min_length=2)
+    email: str = Field(..., description="Unique email address for authentication")
+    phone: Optional[str] = Field(default="", description="Contact mobile number")
+    password: str = Field(..., description="Initial login password (min 8 chars)", min_length=8)
+    role: str = Field(default="applicant", description="Target portal role: 'applicant' or 'officer'")
+
 class UserProfileResponse(BaseModel):
     id: str
     full_name: str

@@ -1146,7 +1146,7 @@ def run_tests():
         page_title = s_html[t_start:t_end].strip()
         assert page_title and "Vite" not in page_title and "React" not in page_title
         seo_titles[slug] = page_title
-        expected_canon = "https://meridian-fairlend-production.up.railway.app/" if slug == "/" else f"https://meridian-fairlend-production.up.railway.app{slug}"
+        expected_canon = "https://rindristi-fairlend-production.up.railway.app/" if slug == "/" else f"https://rindristi-fairlend-production.up.railway.app{slug}"
         assert f'<link rel="canonical" href="{expected_canon}">' in s_html
         assert '<meta name="description"' in s_html
         assert '<meta property="og:image"' in s_html and '/icons/og-share.png"' in s_html
@@ -1212,6 +1212,58 @@ def run_tests():
     r_idle_prof = client.patch("/api/auth/profile", json={"full_name": "Still Alive", "email": p_app_new_email}, headers=idle_hdrs)
     assert r_idle_prof.status_code == 401 and r_idle_prof.json().get("session_expired") is True
     print("[PASS] 43. 10-Minute Session Inactivity Expiry (600s idle timeout) across auth/vault/profile endpoints verified")
+
+    assert 'id="officer-user-management-card"' in html_src
+    assert 'id="off-add-user-name"' in html_src and 'id="btn-off-create-user"' in html_src
+    assert 'loadOfficerUsersList' in js_src and 'createUserAccountFromSettings' in js_src and 'deleteUserAccountFromSettings' in js_src
+
+    assert client.get("/api/auth/users").status_code == 401
+    r_fresh_off = client.post(
+        "/api/auth/signin",
+        json={"email": p_off_new_email, "password": "Password@123", "expected_role": "officer"},
+        headers={"X-Forwarded-For": "198.51.100.12"}
+    )
+    assert r_fresh_off.status_code == 200
+    fresh_off_hdrs = {"Authorization": f"Bearer {r_fresh_off.json()['token']}"}
+    fresh_off_id = r_fresh_off.json()["user"]["id"]
+
+    r_app_mgr_blk = client.get("/api/auth/users", headers=p_app_headers)
+    assert r_app_mgr_blk.status_code == 403
+    r_app_add_blk = client.post("/api/auth/users", json={
+        "full_name": "Blocked Add", "email": f"blk.add.{prof_uid}@example.com", "password": "Password@123", "role": "applicant"
+    }, headers=p_app_headers)
+    assert r_app_add_blk.status_code == 403
+
+    r_list_users = client.get("/api/auth/users", headers=fresh_off_hdrs)
+    assert r_list_users.status_code == 200 and r_list_users.json().get("total", 0) >= 2
+
+    managed_email = f"officer.added.{prof_uid}@example.com"
+    r_add_user = client.post("/api/auth/users", json={
+        "full_name": "Provisioned User",
+        "email": managed_email,
+        "phone": "9822334455",
+        "password": "UserPass@123",
+        "role": "applicant"
+    }, headers=fresh_off_hdrs)
+    assert r_add_user.status_code == 201 and r_add_user.json()["user"]["email"] == managed_email
+    managed_uid = r_add_user.json()["user"]["id"]
+
+    r_dup_add = client.post("/api/auth/users", json={
+        "full_name": "Provisioned User Dup",
+        "email": managed_email,
+        "password": "UserPass@123",
+        "role": "applicant"
+    }, headers=fresh_off_hdrs)
+    assert r_dup_add.status_code == 409
+
+    r_self_del = client.delete(f"/api/auth/users/{fresh_off_id}", headers=fresh_off_hdrs)
+    assert r_self_del.status_code == 400
+
+    r_del_user = client.delete(f"/api/auth/users/{managed_uid}", headers=fresh_off_hdrs)
+    assert r_del_user.status_code == 200 and r_del_user.json()["deleted_user"]["email"] == managed_email
+    r_list_after = client.get("/api/auth/users", headers=fresh_off_hdrs)
+    assert all(u["id"] != managed_uid for u in r_list_after.json().get("users", []))
+    print("[PASS] 44. Loan Officer Settings User Account Management (list/add/delete/guards) verified")
 
     print("=" * 70)
     print("ALL FASTAPI ENDPOINTS & POLICIES VALIDATED SUCCESSFULLY (100% PASS)")
