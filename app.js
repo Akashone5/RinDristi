@@ -29,6 +29,18 @@ function resolveApiBase() {
   return 'http://localhost:5000';
 }
 
+const _nativeFetch = (typeof window !== 'undefined' && typeof window.fetch === 'function') ? window.fetch.bind(window) : null;
+if (_nativeFetch) {
+  window.fetch = function(input, init = {}) {
+    const targetUrl = typeof input === 'string' ? input : (input && input.url ? input.url : '');
+    const opts = (init && typeof init === 'object') ? { ...init } : {};
+    if (targetUrl.includes('/api/') && !opts.credentials) {
+      opts.credentials = 'include';
+    }
+    return _nativeFetch(input, opts);
+  };
+}
+
 const DEFAULT_OFFLINE_TITLE_EN = 'Portal Temporarily Offline';
 const DEFAULT_OFFLINE_MSG_EN = 'RinDristi FairLend AI is currently offline for scheduled maintenance. Online underwriting will resume shortly.';
 const SESSION_IDLE_TIMEOUT_MS = 10 * 60 * 1000;
@@ -728,8 +740,6 @@ window.verifyEmailOtp = async function(scope) {
 
 function buildAuthHeaders(extra = {}) {
   const headers = { ...extra };
-  if (currentAuthUser?.id) headers['X-User-Id'] = String(currentAuthUser.id);
-  if (currentAuthUser?.role) headers['X-User-Role'] = String(currentAuthUser.role);
   if (currentAuthToken && !String(currentAuthToken).startsWith('offline-')) {
     headers['Authorization'] = `Bearer ${currentAuthToken}`;
   }
@@ -939,7 +949,7 @@ window.showAuthAlert = function(msg, isError = true) {
   const alertEl = document.getElementById('auth-alert');
   if (!alertEl) return;
   alertEl.className = isError ? 'auth-alert auth-alert-error' : 'auth-alert auth-alert-success';
-  alertEl.innerHTML = (isError ? '⚠️ ' : '✅ ') + msg;
+  alertEl.innerHTML = (isError ? '⚠️ ' : '✅ ') + escapeHtml(msg);
   alertEl.style.display = 'block';
 };
 
@@ -2041,7 +2051,8 @@ window.applyAuthenticatedSession = async function(user, token) {
 
   try {
     localStorage.setItem('rindristi_auth_user', JSON.stringify(user));
-    if (token) localStorage.setItem('rindristi_auth_token', token);
+    localStorage.removeItem('rindristi_auth_token');
+    if (token) sessionStorage.setItem('rindristi_auth_token', token);
   } catch (e) {}
   recordUserActivity(true);
   startInactivityMonitor();
@@ -2141,7 +2152,11 @@ window.checkExistingSession = async function() {
   let expiredNotice = false;
   try {
     const stored = localStorage.getItem('rindristi_auth_user');
-    const token = localStorage.getItem('rindristi_auth_token');
+    let token = null;
+    try {
+      token = sessionStorage.getItem('rindristi_auth_token') || localStorage.getItem('rindristi_auth_token');
+      localStorage.removeItem('rindristi_auth_token');
+    } catch (e) {}
     const lastActRaw = localStorage.getItem(LAST_ACTIVITY_STORAGE_KEY);
     if (stored) {
       if (lastActRaw && (Date.now() - Number(lastActRaw)) >= SESSION_IDLE_TIMEOUT_MS) {
@@ -2150,41 +2165,39 @@ window.checkExistingSession = async function() {
       } else {
         const user = JSON.parse(stored);
         if (user && user.email) {
-          if (user.id || (token && !String(token).startsWith('offline-'))) {
-            try {
-              const reqHeaders = {};
-              if (user.id) reqHeaders['X-User-Id'] = String(user.id);
-              if (token && !String(token).startsWith('offline-')) {
-                reqHeaders['Authorization'] = `Bearer ${token}`;
+          try {
+            const reqHeaders = {};
+            if (token && !String(token).startsWith('offline-')) {
+              reqHeaders['Authorization'] = `Bearer ${token}`;
+            }
+            const verifyRes = await fetch(`${state.apiBase}/api/auth/session`, {
+              headers: reqHeaders,
+              credentials: 'include'
+            });
+            if (verifyRes.status === 401 || verifyRes.status === 404) {
+              const verifyErr = await verifyRes.json().catch(() => ({}));
+              clearStoredAuthSession();
+              currentAuthUser = null;
+              currentAuthToken = null;
+              activeUserSettings = getDefaultUserSettings('applicant');
+              draftUserSettings = { ...activeUserSettings };
+              applyVisualSettingsToDOM(activeUserSettings);
+              syncSiteAvailabilityUI();
+              if (verifyRes.status === 401 && verifyErr && verifyErr.session_expired) {
+                const expiredMsg = getLangDict().auth_session_expired_inactivity;
+                window.showAuthAlert(expiredMsg, true);
+                window.showRinDristiToast(expiredMsg, true);
               }
-              const verifyRes = await fetch(`${state.apiBase}/api/auth/session?user_id=${encodeURIComponent(user.id || '')}`, {
-                headers: reqHeaders
-              });
-              if (verifyRes.status === 401 || verifyRes.status === 404) {
-                const verifyErr = await verifyRes.json().catch(() => ({}));
-                clearStoredAuthSession();
-                currentAuthUser = null;
-                currentAuthToken = null;
-                activeUserSettings = getDefaultUserSettings('applicant');
-                draftUserSettings = { ...activeUserSettings };
-                applyVisualSettingsToDOM(activeUserSettings);
-                syncSiteAvailabilityUI();
-                if (verifyRes.status === 401 && verifyErr && verifyErr.session_expired) {
-                  const expiredMsg = getLangDict().auth_session_expired_inactivity;
-                  window.showAuthAlert(expiredMsg, true);
-                  window.showRinDristiToast(expiredMsg, true);
-                }
+              return;
+            }
+            if (verifyRes.ok) {
+              const verified = await verifyRes.json();
+              if (verified && verified.user) {
+                await window.applyAuthenticatedSession(verified.user, token);
                 return;
               }
-              if (verifyRes.ok) {
-                const verified = await verifyRes.json();
-                if (verified && verified.user) {
-                  await window.applyAuthenticatedSession(verified.user, token);
-                  return;
-                }
-              }
-            } catch (e) {}
-          }
+            }
+          } catch (e) {}
           await window.applyAuthenticatedSession(user, token);
           return;
         }
@@ -2450,7 +2463,7 @@ window.handleMaintOfficerSignIn = async function(e) {
     } else {
       if (alertEl) {
         alertEl.className = 'auth-alert auth-alert-error';
-        alertEl.innerHTML = '⚠️ ' + (data.error || (hi ? 'अधिकारी प्रमाणीकरण विफल रहा।' : 'Officer authentication failed.'));
+        alertEl.innerHTML = '⚠️ ' + escapeHtml(data.error || (hi ? 'अधिकारी प्रमाणीकरण विफल रहा।' : 'Officer authentication failed.'));
         alertEl.style.display = 'block';
       }
     }
@@ -5250,9 +5263,7 @@ window.refreshDatabaseTable = async function() {
   const isOfficer = currentAuthUser.role === 'officer';
 
   try {
-    const queryParams = isOfficer
-      ? '?role=officer'
-      : `?user_id=${encodeURIComponent(currentAuthUser.id)}&role=applicant&email=${encodeURIComponent(currentAuthUser.email || '')}`;
+    const queryParams = isOfficer ? '?role=officer' : '';
     const response = await fetch(`${state.apiBase}/api/saved-applications${queryParams}`, { headers: buildAuthHeaders() });
     if (response.status === 401) {
       const errData = await response.json().catch(() => ({}));
@@ -5512,11 +5523,11 @@ function updateUI() {
         <div class="factor-left">
           <div class="factor-icon">✓</div>
           <div>
-            <div class="factor-title">${s.title}</div>
-            <div class="factor-desc">${s.desc}</div>
+            <div class="factor-title">${escapeHtml(s.title)}</div>
+            <div class="factor-desc">${escapeHtml(s.desc)}</div>
           </div>
         </div>
-        <div class="factor-impact">${s.impact}</div>
+        <div class="factor-impact">${escapeHtml(s.impact)}</div>
       </div>
     `).join('');
   }
@@ -5535,11 +5546,11 @@ function updateUI() {
           <div class="factor-left">
             <div class="factor-icon">✕</div>
             <div>
-              <div class="factor-title">${f.title}</div>
-              <div class="factor-desc">${f.desc}</div>
+              <div class="factor-title">${escapeHtml(f.title)}</div>
+              <div class="factor-desc">${escapeHtml(f.desc)}</div>
             </div>
           </div>
-          <div class="factor-impact">${f.impact}</div>
+          <div class="factor-impact">${escapeHtml(f.impact)}</div>
         </div>
       `).join('');
     }
@@ -5559,7 +5570,7 @@ function updateUI() {
           <div class="action-num">→</div>
           <div class="action-content">
             <div class="action-title">${lang === 'hi' ? 'अनुशंसा' : 'Recommended Step'}</div>
-            <div class="action-desc">${action}</div>
+            <div class="action-desc">${escapeHtml(action)}</div>
           </div>
         </div>
       `).join('');
@@ -6802,7 +6813,7 @@ async function renderModelPerformanceCharts() {
     return `
       <div style="margin-bottom: 0.85rem;">
         <div style="display: flex; justify-content: space-between; font-size: 0.82rem; margin-bottom: 3px;">
-          <span style="font-weight: 600; color: #1E293B;">${label}</span>
+          <span style="font-weight: 600; color: #1E293B;">${escapeHtml(label)}</span>
           <span style="font-weight: 800; color: ${color};">${isPos ? '+' : ''}${Number(item.weight).toFixed(3)} ${hi ? 'लॉग-ऑड्स' : 'log-odds'}</span>
         </div>
         <div style="background: #E2E8F0; height: 9px; border-radius: 5px; overflow: hidden;">

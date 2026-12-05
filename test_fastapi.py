@@ -8,6 +8,7 @@ from main import app
 from src.api import email_service
 
 client = TestClient(app)
+client.event_hooks["response"].append(lambda _res: client.cookies.clear())
 
 def run_tests():
     print("=" * 70)
@@ -57,12 +58,18 @@ def run_tests():
     print("[PASS] 7b2. GET /robots.txt -> 200 Robots directive served")
 
     res = client.options("/api/predict", headers={
-        "Origin": "https://rindristi-client.netlify.app",
+        "Origin": "https://rindristi-fairlend-production.up.railway.app",
         "Access-Control-Request-Method": "POST"
     })
     assert res.status_code in (200, 204)
-    assert res.headers.get("access-control-allow-origin") == "*"
-    print("[PASS] 7c. OPTIONS /api/predict -> CORS wildcard enabled")
+    assert res.headers.get("access-control-allow-origin") == "https://rindristi-fairlend-production.up.railway.app"
+    assert res.headers.get("access-control-allow-credentials") == "true"
+    evil_cors = client.options("/api/predict", headers={
+        "Origin": "https://evil-attacker.example",
+        "Access-Control-Request-Method": "POST"
+    })
+    assert "access-control-allow-origin" not in {k.lower(): v for k, v in evil_cors.headers.items()}
+    print("[PASS] 7c. OPTIONS /api/predict -> Strict CORS allowlist verified")
 
     res = client.post("/api/auth/signup", json={
         "full_name": "Test User",
@@ -98,9 +105,7 @@ def run_tests():
     applicant_token = app_data.get("token", "")
     assert applicant_token, "Applicant signin did not issue Bearer token"
     app_headers = {
-        "Authorization": f"Bearer {applicant_token}",
-        "X-User-Id": applicant_id,
-        "X-User-Role": "applicant"
+        "Authorization": f"Bearer {applicant_token}"
     }
     print(f"[PASS] 10. POST /api/auth/signin -> 200 Applicant authenticated with Bearer token ({app_data['user']['email']})")
 
@@ -125,9 +130,7 @@ def run_tests():
     officer_token = off_data.get("token", "")
     assert officer_token, "Officer signin did not issue Bearer token"
     off_headers = {
-        "Authorization": f"Bearer {officer_token}",
-        "X-User-Id": officer_id,
-        "X-User-Role": "officer"
+        "Authorization": f"Bearer {officer_token}"
     }
     print(f"[PASS] 12. POST /api/auth/signin -> 200 Officer authenticated with Bearer token ({off_data['user']['email']})")
 
@@ -142,6 +145,7 @@ def run_tests():
     assert res.status_code == 200 and res.json()["success"] is True
     print("[PASS] 14. POST /api/auth/forgot-password -> 200 Reset instructions dispatched")
 
+    client.cookies.clear()
     res = client.get("/api/auth/session")
     assert res.status_code == 401
     res = client.get("/api/auth/session", headers={"Authorization": f"Bearer {applicant_token}"})
@@ -160,9 +164,7 @@ def run_tests():
     assert res.status_code == 200
     applicant_token = res.json()["token"]
     app_headers = {
-        "Authorization": f"Bearer {applicant_token}",
-        "X-User-Id": applicant_id,
-        "X-User-Role": "applicant"
+        "Authorization": f"Bearer {applicant_token}"
     }
     res = client.get("/api/auth/session", headers={"Authorization": f"Bearer {applicant_token}"})
     assert res.status_code == 200 and res.json()["user"]["role"] == "applicant"
@@ -278,6 +280,7 @@ def run_tests():
     assert any(a["application_no"] == created_app_no for a in app_vault)
     print(f"[PASS] 20. GET /api/saved-applications -> 200 Applicant isolated list ({len(app_vault)} records)")
 
+    client.cookies.clear()
     res = client.get("/api/saved-applications")
     assert res.status_code == 401
     res = client.get("/api/saved-applications?role=officer", headers=app_headers)
@@ -1264,6 +1267,72 @@ def run_tests():
     r_list_after = client.get("/api/auth/users", headers=fresh_off_hdrs)
     assert all(u["id"] != managed_uid for u in r_list_after.json().get("users", []))
     print("[PASS] 44. Loan Officer Settings User Account Management (list/add/delete/guards) verified")
+
+    with TestClient(app) as anon_client:
+        spoof_headers = {"X-User-Id": officer_id, "X-User-Role": "officer"}
+        assert anon_client.get("/api/auth/session", headers=spoof_headers).status_code == 401
+        assert anon_client.get(f"/api/auth/session?user_id={officer_id}").status_code == 401
+        assert anon_client.get("/api/saved-applications", headers=spoof_headers).status_code == 401
+        assert anon_client.get(f"/api/saved-applications?user_id={applicant_id}").status_code == 401
+        assert anon_client.get("/api/applicants", headers=spoof_headers).status_code == 403
+        assert anon_client.get("/api/fairness", headers=spoof_headers).status_code == 403
+        assert anon_client.get("/api/accuracy", headers=spoof_headers).status_code == 403
+        assert anon_client.post("/api/system/availability", json={"online": False}, headers=spoof_headers).status_code == 403
+
+    sec_res = client.get("/api/health")
+    assert sec_res.status_code == 200
+    sec_hdrs = {k.lower(): v for k, v in sec_res.headers.items()}
+    assert sec_hdrs.get("x-content-type-options") == "nosniff"
+    assert sec_hdrs.get("x-frame-options") == "DENY"
+    assert sec_hdrs.get("referrer-policy") == "strict-origin-when-cross-origin"
+    assert "camera=()" in sec_hdrs.get("permissions-policy", "")
+    assert sec_hdrs.get("cross-origin-opener-policy") == "same-origin"
+    assert "default-src 'self'" in sec_hdrs.get("content-security-policy", "")
+    assert "no-store" in sec_hdrs.get("cache-control", "")
+
+    from src.api.rate_limit import get_client_ip
+    from types import SimpleNamespace
+    mock_req_xff = SimpleNamespace(headers={"x-forwarded-for": "1.2.3.4, 203.0.113.9"}, client=SimpleNamespace(host="127.0.0.1"))
+    assert get_client_ip(mock_req_xff) == "203.0.113.9"
+    mock_req_real = SimpleNamespace(headers={"x-real-ip": "198.51.100.7", "x-forwarded-for": "1.2.3.4"}, client=SimpleNamespace(host="127.0.0.1"))
+    assert get_client_ip(mock_req_real) == "198.51.100.7"
+
+    oversize_payload = b'{"padding":"' + (b"x" * 1050000) + b'"}'
+    oversize_res = client.post("/api/predict", content=oversize_payload, headers={"Content-Type": "application/json"})
+    assert oversize_res.status_code == 413
+
+    with TestClient(app) as cookie_client:
+        login_res = cookie_client.post("/api/auth/signin", json={
+            "email": "applicant@rindristi.in",
+            "password": "Applicant@123",
+            "expected_role": "applicant"
+        })
+        assert login_res.status_code == 200
+        set_cookie_raw = login_res.headers.get("set-cookie", "")
+        assert "rindristi_session=" in set_cookie_raw
+        assert "httponly" in set_cookie_raw.lower()
+        assert cookie_client.get("/api/auth/session").status_code == 200
+        assert cookie_client.get("/api/saved-applications").status_code == 200
+        logout_res = cookie_client.post("/api/auth/logout")
+        assert logout_res.status_code == 200
+        assert cookie_client.get("/api/auth/session").status_code == 401
+
+    prev_env = os.environ.get("ENVIRONMENT")
+    os.environ["ENVIRONMENT"] = "production"
+    try:
+        with TestClient(app) as prod_anon:
+            assert prod_anon.get("/docs").status_code == 403
+            assert prod_anon.get("/openapi.json").status_code == 403
+            assert prod_anon.get("/docs", headers=app_headers).status_code == 403
+            assert prod_anon.get("/docs", headers=off_headers).status_code == 200
+            assert prod_anon.get("/openapi.json", headers=off_headers).status_code == 200
+    finally:
+        if prev_env is None:
+            os.environ.pop("ENVIRONMENT", None)
+        else:
+            os.environ["ENVIRONMENT"] = prev_env
+
+    print("[PASS] 45. Security Hardening Suite (spoof block, headers, CORS, 413 limit, XFF, HttpOnly cookie, prod docs gate) verified")
 
     print("=" * 70)
     print("ALL FASTAPI ENDPOINTS & POLICIES VALIDATED SUCCESSFULLY (100% PASS)")

@@ -4,6 +4,7 @@ from fastapi.responses import JSONResponse
 
 from backend import predict_loan, explain_decision, simulate_what_if
 import database
+from src.api.rate_limit import api_burst_limiter, get_client_ip
 from src.api.schemas import (
     WhatIfRequest,
     OfficerSanctionRequest,
@@ -16,12 +17,21 @@ from src.api.schemas import (
 router = APIRouter(prefix="/api", tags=["Loan Underwriting & Decisioning"])
 
 def _resolve_caller(
+    request: Optional[Request] = None,
     authorization: Optional[str] = None,
-    x_user_id: Optional[str] = None,
-    x_user_role: Optional[str] = None
+    x_session_token: Optional[str] = None
 ) -> Tuple[Optional[str], Optional[str], Optional[str], Optional[str]]:
+    token = ""
     if authorization and authorization.strip():
-        verified = database.verify_session_token(authorization)
+        raw = authorization.strip()
+        token = raw[7:].strip() if raw.lower().startswith("bearer ") else raw
+    elif x_session_token and x_session_token.strip():
+        token = x_session_token.strip()
+    elif request is not None:
+        token = (request.cookies.get("rindristi_session") or "").strip()
+
+    if token:
+        verified = database.verify_session_token(token)
         if not verified:
             return None, None, None, None
         uid = str(verified.get("id") or "").strip() or None
@@ -30,16 +40,7 @@ def _resolve_caller(
         name = str(verified.get("full_name") or verified.get("email") or "User")
         return uid, role, email, name
 
-    clean_uid = (x_user_id or "").strip() or None
-    clean_role = (x_user_role or "").strip().lower() or None
-    if clean_uid:
-        profile = database.get_user_profile(clean_uid)
-        if profile:
-            prof_role = str(profile.get("role") or clean_role or "applicant").strip().lower()
-            prof_email = str(profile.get("email") or "").strip().lower() or None
-            prof_name = str(profile.get("full_name") or prof_email or "User")
-            return str(profile["id"]), prof_role, prof_email, prof_name
-    return clean_uid, clean_role, None, None
+    return None, None, None, None
 
 def _offline_guard(x_user_id: Optional[str] = None, x_user_role: Optional[str] = None, officer_key: Optional[str] = None):
     avail = database.get_site_availability()
@@ -73,10 +74,19 @@ def _offline_guard(x_user_id: Optional[str] = None, x_user_role: Optional[str] =
 async def submit_application(
     request: Request,
     authorization: Optional[str] = Header(default=None, alias="Authorization"),
-    x_user_id: Optional[str] = Header(default=None, alias="X-User-Id"),
-    x_user_role: Optional[str] = Header(default=None, alias="X-User-Role")
+    x_session_token: Optional[str] = Header(default=None, alias="X-Session-Token")
 ):
-    caller_uid, caller_role, caller_email, _ = _resolve_caller(authorization, x_user_id, x_user_role)
+    client_ip = get_client_ip(request)
+    blocked, retry_after = api_burst_limiter.is_blocked(client_ip, "underwriting_apply")
+    if blocked:
+        return JSONResponse(
+            status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+            headers={"Retry-After": str(retry_after)},
+            content={"success": False, "error": f"Too many submissions. Please wait {retry_after} seconds."}
+        )
+    api_burst_limiter.record_failure(client_ip, "underwriting_apply")
+
+    caller_uid, caller_role, caller_email, _ = _resolve_caller(request=request, authorization=authorization, x_session_token=x_session_token)
     guard_resp = _offline_guard(x_user_id=caller_uid, x_user_role=caller_role)
     if guard_resp is not None:
         return guard_resp
@@ -91,9 +101,10 @@ async def submit_application(
     try:
         payload = await request.json()
     except Exception as e:
+        print(f"[WARN] Invalid JSON on /api/apply: {e}")
         return JSONResponse(
             status_code=status.HTTP_400_BAD_REQUEST,
-            content={"success": False, "error": f"Invalid JSON payload: {str(e)}"}
+            content={"success": False, "error": "Invalid JSON request body."}
         )
 
     submitted_email = str(payload.get("email") or payload.get("applicant_email") or "").strip().lower()
@@ -107,7 +118,7 @@ async def submit_application(
                 payload.pop("applicant_email", None)
                 payload.pop("email", None)
         else:
-            user_id = payload.get("user_id") or payload.get("applicant_id")
+            user_id = None
             if submitted_email:
                 payload["applicant_email"] = submitted_email
 
@@ -139,9 +150,10 @@ async def submit_application(
             content={"success": False, "error": str(val_err)}
         )
     except Exception as e:
+        print(f"[ERROR] /api/apply failure: {e}")
         return JSONResponse(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            content={"success": False, "error": str(e)}
+            content={"success": False, "error": "Unable to submit loan application right now."}
         )
 
 @router.post(
@@ -156,19 +168,29 @@ async def submit_application(
 async def predict_decision(
     request: Request,
     authorization: Optional[str] = Header(default=None, alias="Authorization"),
-    x_user_id: Optional[str] = Header(default=None, alias="X-User-Id"),
-    x_user_role: Optional[str] = Header(default=None, alias="X-User-Role")
+    x_session_token: Optional[str] = Header(default=None, alias="X-Session-Token")
 ):
-    caller_uid, caller_role, _, _ = _resolve_caller(authorization, x_user_id, x_user_role)
+    client_ip = get_client_ip(request)
+    blocked, retry_after = api_burst_limiter.is_blocked(client_ip, "underwriting_predict")
+    if blocked:
+        return JSONResponse(
+            status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+            headers={"Retry-After": str(retry_after)},
+            content={"success": False, "error": f"Too many evaluation requests. Please wait {retry_after} seconds."}
+        )
+    api_burst_limiter.record_failure(client_ip, "underwriting_predict")
+
+    caller_uid, caller_role, _, _ = _resolve_caller(request=request, authorization=authorization, x_session_token=x_session_token)
     guard_resp = _offline_guard(x_user_id=caller_uid, x_user_role=caller_role)
     if guard_resp is not None:
         return guard_resp
     try:
         payload = await request.json()
     except Exception as e:
+        print(f"[WARN] Invalid JSON on /api/predict: {e}")
         return JSONResponse(
             status_code=status.HTTP_400_BAD_REQUEST,
-            content={"success": False, "error": f"Invalid JSON payload: {str(e)}"}
+            content={"success": False, "error": "Invalid JSON request body."}
         )
 
     try:
@@ -186,9 +208,10 @@ async def predict_decision(
             }
         )
     except Exception as e:
+        print(f"[ERROR] /api/predict failure: {e}")
         return JSONResponse(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            content={"success": False, "error": str(e)}
+            content={"success": False, "error": "Unable to evaluate credit score right now."}
         )
 
 @router.post(
@@ -202,11 +225,11 @@ async def predict_decision(
 )
 async def scenario_simulation(
     payload: WhatIfRequest,
+    request: Request,
     authorization: Optional[str] = Header(default=None, alias="Authorization"),
-    x_user_id: Optional[str] = Header(default=None, alias="X-User-Id"),
-    x_user_role: Optional[str] = Header(default=None, alias="X-User-Role")
+    x_session_token: Optional[str] = Header(default=None, alias="X-Session-Token")
 ):
-    caller_uid, caller_role, _, _ = _resolve_caller(authorization, x_user_id, x_user_role)
+    caller_uid, caller_role, _, _ = _resolve_caller(request=request, authorization=authorization, x_session_token=x_session_token)
     guard_resp = _offline_guard(x_user_id=caller_uid, x_user_role=caller_role)
     if guard_resp is not None:
         return guard_resp
@@ -217,9 +240,10 @@ async def scenario_simulation(
             content={"success": True, "simulation": sim_res}
         )
     except Exception as e:
+        print(f"[ERROR] /api/what-if failure: {e}")
         return JSONResponse(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            content={"success": False, "error": str(e)}
+            content={"success": False, "error": "Unable to simulate counterfactual scenario right now."}
         )
 
 @router.post(
@@ -233,16 +257,15 @@ async def scenario_simulation(
 )
 async def officer_sanction(
     payload: OfficerSanctionRequest,
+    request: Request,
     authorization: Optional[str] = Header(default=None, alias="Authorization"),
-    x_user_id: Optional[str] = Header(default=None, alias="X-User-Id"),
-    x_user_role: Optional[str] = Header(default=None, alias="X-User-Role"),
+    x_session_token: Optional[str] = Header(default=None, alias="X-Session-Token"),
     x_officer_key: Optional[str] = Header(default=None, alias="X-Officer-Key")
 ):
-    caller_uid, caller_role, _, caller_name = _resolve_caller(authorization, x_user_id, x_user_role)
-    role = payload.officer_role or caller_role
+    caller_uid, caller_role, _, caller_name = _resolve_caller(request=request, authorization=authorization, x_session_token=x_session_token)
     is_officer, actor_name = database.is_verified_officer(
         user_id=caller_uid,
-        user_role=role,
+        user_role=caller_role,
         officer_key=x_officer_key
     )
     if not is_officer:
@@ -283,13 +306,13 @@ async def officer_sanction(
     summary="Retrieve persistent compliance audit trail (Officer Only)"
 )
 async def list_officer_audit_logs(
+    request: Request,
     limit: int = Query(default=100, ge=1, le=500),
     authorization: Optional[str] = Header(default=None, alias="Authorization"),
-    x_user_id: Optional[str] = Header(default=None, alias="X-User-Id"),
-    x_user_role: Optional[str] = Header(default=None, alias="X-User-Role"),
+    x_session_token: Optional[str] = Header(default=None, alias="X-Session-Token"),
     x_officer_key: Optional[str] = Header(default=None, alias="X-Officer-Key")
 ):
-    caller_uid, caller_role, _, _ = _resolve_caller(authorization, x_user_id, x_user_role)
+    caller_uid, caller_role, _, _ = _resolve_caller(request=request, authorization=authorization, x_session_token=x_session_token)
     is_officer, _ = database.is_verified_officer(user_id=caller_uid, user_role=caller_role, officer_key=x_officer_key)
     if not is_officer:
         return JSONResponse(
@@ -309,12 +332,12 @@ async def list_officer_audit_logs(
 )
 async def create_officer_audit_log(
     payload: AuditLogCreateRequest,
+    request: Request,
     authorization: Optional[str] = Header(default=None, alias="Authorization"),
-    x_user_id: Optional[str] = Header(default=None, alias="X-User-Id"),
-    x_user_role: Optional[str] = Header(default=None, alias="X-User-Role"),
+    x_session_token: Optional[str] = Header(default=None, alias="X-Session-Token"),
     x_officer_key: Optional[str] = Header(default=None, alias="X-Officer-Key")
 ):
-    caller_uid, caller_role, _, caller_name = _resolve_caller(authorization, x_user_id, x_user_role)
+    caller_uid, caller_role, _, caller_name = _resolve_caller(request=request, authorization=authorization, x_session_token=x_session_token)
     is_officer, actor_name = database.is_verified_officer(user_id=caller_uid, user_role=caller_role, officer_key=x_officer_key)
     if not is_officer:
         return JSONResponse(
@@ -340,13 +363,13 @@ async def create_officer_audit_log(
     summary="Download atomic full vault snapshot (Officer Only)"
 )
 async def export_officer_vault_backup(
+    request: Request,
     format: str = Query(default="json", description="Backup format: 'json' or 'sqlite'"),
     authorization: Optional[str] = Header(default=None, alias="Authorization"),
-    x_user_id: Optional[str] = Header(default=None, alias="X-User-Id"),
-    x_user_role: Optional[str] = Header(default=None, alias="X-User-Role"),
+    x_session_token: Optional[str] = Header(default=None, alias="X-Session-Token"),
     x_officer_key: Optional[str] = Header(default=None, alias="X-Officer-Key")
 ):
-    caller_uid, caller_role, _, _ = _resolve_caller(authorization, x_user_id, x_user_role)
+    caller_uid, caller_role, _, _ = _resolve_caller(request=request, authorization=authorization, x_session_token=x_session_token)
     is_officer, _ = database.is_verified_officer(user_id=caller_uid, user_role=caller_role, officer_key=x_officer_key)
     if not is_officer:
         return JSONResponse(
@@ -369,15 +392,13 @@ async def export_officer_vault_backup(
     response_model=SavedApplicationsResponse
 )
 async def list_saved_applications(
-    user_id: Optional[str] = Query(default=None, description="Applicant profile ID filter"),
+    request: Request,
     role: Optional[str] = Query(default=None, description="Viewer role: applicant or officer"),
-    email: Optional[str] = Query(default=None, description="Optional email filter"),
     authorization: Optional[str] = Header(default=None, alias="Authorization"),
-    x_user_id: Optional[str] = Header(default=None, alias="X-User-Id"),
-    x_user_role: Optional[str] = Header(default=None, alias="X-User-Role"),
+    x_session_token: Optional[str] = Header(default=None, alias="X-Session-Token"),
     x_officer_key: Optional[str] = Header(default=None, alias="X-Officer-Key")
 ):
-    caller_uid, caller_role, caller_email, _ = _resolve_caller(authorization, x_user_id, x_user_role)
+    caller_uid, caller_role, caller_email, _ = _resolve_caller(request=request, authorization=authorization, x_session_token=x_session_token)
     requested_role = (role or "").strip().lower()
 
     if caller_uid and caller_role == "applicant":
@@ -393,9 +414,9 @@ async def list_saved_applications(
         resolved_role = "applicant"
         resolved_email = caller_email
     else:
-        resolved_user_id = caller_uid or user_id
-        resolved_role = (requested_role or caller_role or ("applicant" if resolved_user_id else "")).strip().lower()
-        resolved_email = caller_email or email
+        resolved_user_id = caller_uid
+        resolved_role = (requested_role or caller_role or "").strip().lower()
+        resolved_email = caller_email
 
         if resolved_role == "officer":
             is_officer, _ = database.is_verified_officer(
@@ -419,15 +440,6 @@ async def list_saved_applications(
                     "error": "Authentication required to access saved applications."
                 }
             )
-        else:
-            profile = database.get_user_profile(str(resolved_user_id))
-            if not profile:
-                return JSONResponse(
-                    status_code=status.HTTP_401_UNAUTHORIZED,
-                    content={"success": False, "error": "Invalid applicant identity."}
-                )
-            resolved_role = "applicant"
-            resolved_email = profile.get("email")
 
     if resolved_role != "officer":
         guard_resp = _offline_guard(x_user_id=resolved_user_id, x_user_role=resolved_role)
@@ -463,12 +475,12 @@ async def list_saved_applications(
 )
 async def get_application(
     application_no: str,
+    request: Request,
     authorization: Optional[str] = Header(default=None, alias="Authorization"),
-    x_user_id: Optional[str] = Header(default=None, alias="X-User-Id"),
-    x_user_role: Optional[str] = Header(default=None, alias="X-User-Role"),
+    x_session_token: Optional[str] = Header(default=None, alias="X-Session-Token"),
     x_officer_key: Optional[str] = Header(default=None, alias="X-Officer-Key")
 ):
-    caller_uid, caller_role, caller_email, _ = _resolve_caller(authorization, x_user_id, x_user_role)
+    caller_uid, caller_role, caller_email, _ = _resolve_caller(request=request, authorization=authorization, x_session_token=x_session_token)
     guard_resp = _offline_guard(x_user_id=caller_uid, x_user_role=caller_role, officer_key=x_officer_key)
     if guard_resp is not None:
         return guard_resp
@@ -517,12 +529,12 @@ async def get_application(
 async def update_application(
     application_no: str,
     payload: ApplicationUpdateRequest,
+    request: Request,
     authorization: Optional[str] = Header(default=None, alias="Authorization"),
-    x_user_id: Optional[str] = Header(default=None, alias="X-User-Id"),
-    x_user_role: Optional[str] = Header(default=None, alias="X-User-Role"),
+    x_session_token: Optional[str] = Header(default=None, alias="X-Session-Token"),
     x_officer_key: Optional[str] = Header(default=None, alias="X-Officer-Key")
 ):
-    caller_uid, caller_role, caller_email, caller_name = _resolve_caller(authorization, x_user_id, x_user_role)
+    caller_uid, caller_role, caller_email, caller_name = _resolve_caller(request=request, authorization=authorization, x_session_token=x_session_token)
     guard_resp = _offline_guard(x_user_id=caller_uid, x_user_role=caller_role, officer_key=x_officer_key)
     if guard_resp is not None:
         return guard_resp

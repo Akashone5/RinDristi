@@ -3,7 +3,8 @@ import json
 import os
 import re
 from contextlib import asynccontextmanager
-from typing import Dict, Any
+from http.cookies import SimpleCookie
+from typing import Dict, Any, List
 
 from fastapi import FastAPI, Request, Response, status
 from fastapi.middleware.cors import CORSMiddleware
@@ -68,17 +69,187 @@ app = FastAPI(
     ]
 )
 
+DEFAULT_CANONICAL_BASE = "https://rindristi-fairlend-production.up.railway.app"
+MAX_REQUEST_BODY_BYTES = 1048576
+
+def _get_allowed_cors_origins() -> List[str]:
+    base_origins = [
+        "https://rindristi-fairlend-production.up.railway.app",
+        "http://localhost:5000",
+        "http://127.0.0.1:5000",
+        "http://localhost:5055",
+        "http://127.0.0.1:5055",
+        "http://localhost:3000",
+        "http://127.0.0.1:3000",
+    ]
+    extra = os.environ.get("CORS_ALLOWED_ORIGINS", "").strip()
+    if extra:
+        for item in extra.split(","):
+            clean = item.strip().rstrip("/")
+            if clean and clean not in base_origins:
+                base_origins.append(clean)
+    return base_origins
+
+def _extract_token_from_scope(scope: Dict[str, Any]) -> str:
+    auth_val = ""
+    xsess_val = ""
+    cookie_val = ""
+    for raw_k, raw_v in scope.get("headers") or []:
+        k = raw_k.decode("latin-1").lower()
+        if k == "authorization":
+            auth_val = raw_v.decode("latin-1").strip()
+        elif k == "x-session-token":
+            xsess_val = raw_v.decode("latin-1").strip()
+        elif k == "cookie":
+            cookie_val = raw_v.decode("latin-1")
+    if auth_val:
+        return auth_val[7:].strip() if auth_val.lower().startswith("bearer ") else auth_val
+    if xsess_val:
+        return xsess_val
+    if cookie_val:
+        jar = SimpleCookie()
+        try:
+            jar.load(cookie_val)
+            if "rindristi_session" in jar:
+                return jar["rindristi_session"].value.strip()
+        except Exception:
+            pass
+    return ""
+
+def _is_docs_restricted(path: str) -> bool:
+    if path not in ("/docs", "/docs/oauth2-redirect", "/redoc", "/openapi.json"):
+        return False
+    override = os.environ.get("ENABLE_API_DOCS", "").strip().lower()
+    if override == "true":
+        return False
+    if override == "false":
+        return True
+    env_name = os.environ.get("ENVIRONMENT", "").strip().lower()
+    return env_name == "production" or bool(os.environ.get("RAILWAY_ENVIRONMENT", "").strip())
+
+class _RequestTooLargeError(Exception):
+    pass
+
+class SecurityHardeningMiddleware:
+    def __init__(self, app_instance):
+        self.app = app_instance
+
+    async def __call__(self, scope, receive, send):
+        if scope.get("type") != "http":
+            await self.app(scope, receive, send)
+            return
+
+        path = scope.get("path") or "/"
+        headers_dict = {
+            k.decode("latin-1").lower(): v.decode("latin-1")
+            for k, v in (scope.get("headers") or [])
+        }
+
+        cl_raw = headers_dict.get("content-length")
+        if cl_raw is not None:
+            try:
+                if int(cl_raw) > MAX_REQUEST_BODY_BYTES:
+                    resp = JSONResponse(
+                        status_code=413,
+                        content={"success": False, "error": "Request body exceeds maximum allowed size (1 MB)."}
+                    )
+                    await resp(scope, receive, send)
+                    return
+            except ValueError:
+                resp = JSONResponse(
+                    status_code=status.HTTP_400_BAD_REQUEST,
+                    content={"success": False, "error": "Invalid Content-Length header."}
+                )
+                await resp(scope, receive, send)
+                return
+
+        if _is_docs_restricted(path):
+            tok = _extract_token_from_scope(scope)
+            verified = database.verify_session_token(tok) if tok else None
+            if not verified or str(verified.get("role") or "").strip().lower() != "officer":
+                resp = JSONResponse(
+                    status_code=status.HTTP_403_FORBIDDEN,
+                    content={"success": False, "error": "Forbidden: Interactive API documentation is restricted to Loan Officers."}
+                )
+                await resp(scope, receive, send)
+                return
+
+        seen_bytes = 0
+
+        async def guarded_receive():
+            nonlocal seen_bytes
+            message = await receive()
+            if message.get("type") == "http.request":
+                seen_bytes += len(message.get("body") or b"")
+                if seen_bytes > MAX_REQUEST_BODY_BYTES:
+                    raise _RequestTooLargeError()
+            return message
+
+        is_api = path == "/api" or path.startswith("/api/")
+        is_docs = path in ("/docs", "/docs/oauth2-redirect", "/redoc")
+        csp_val = (
+            "default-src 'self' https://cdn.jsdelivr.net; script-src 'self' 'unsafe-inline' https://cdn.jsdelivr.net; "
+            "style-src 'self' 'unsafe-inline' https://cdn.jsdelivr.net; img-src 'self' data: https://fastapi.tiangolo.com; "
+            "connect-src 'self'; object-src 'none'; base-uri 'self'; frame-ancestors 'none'"
+            if is_docs
+            else (
+                "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; "
+                "img-src 'self' data: blob:; font-src 'self' data:; "
+                "connect-src 'self' https://rindristi-fairlend-production.up.railway.app; "
+                "object-src 'none'; base-uri 'self'; form-action 'self'; frame-ancestors 'none'"
+            )
+        )
+
+        async def secured_send(message):
+            if message.get("type") == "http.response.start":
+                raw_headers = list(message.get("headers") or [])
+                existing_keys = {k.decode("latin-1").lower() for k, _ in raw_headers}
+
+                def add_if_absent(name: str, val: str):
+                    if name.lower() not in existing_keys:
+                        raw_headers.append((name.lower().encode("latin-1"), val.encode("latin-1")))
+                        existing_keys.add(name.lower())
+
+                add_if_absent("strict-transport-security", "max-age=31536000; includeSubDomains")
+                add_if_absent("x-content-type-options", "nosniff")
+                add_if_absent("x-frame-options", "DENY")
+                add_if_absent("referrer-policy", "strict-origin-when-cross-origin")
+                add_if_absent("permissions-policy", "geolocation=(), microphone=(), camera=(), payment=(), usb=()")
+                add_if_absent("cross-origin-opener-policy", "same-origin")
+                add_if_absent("content-security-policy", csp_val)
+
+                if is_api:
+                    filtered = [
+                        (k, v) for k, v in raw_headers
+                        if k.decode("latin-1").lower() not in ("cache-control", "pragma", "expires")
+                    ]
+                    filtered.append((b"cache-control", b"no-store, no-cache, must-revalidate, private"))
+                    filtered.append((b"pragma", b"no-cache"))
+                    filtered.append((b"expires", b"0"))
+                    raw_headers = filtered
+
+                message["headers"] = raw_headers
+            await send(message)
+
+        try:
+            await self.app(scope, guarded_receive, secured_send)
+        except _RequestTooLargeError:
+            resp = JSONResponse(
+                status_code=413,
+                content={"success": False, "error": "Request body exceeds maximum allowed size (1 MB)."}
+            )
+            await resp(scope, receive, secured_send)
+
+app.add_middleware(GZipMiddleware, minimum_size=500)
+app.add_middleware(SecurityHardeningMiddleware)
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"],
-    allow_credentials=False,
-    allow_methods=["*"],
-    allow_headers=["*"],
-    expose_headers=["*"],
+    allow_origins=_get_allowed_cors_origins(),
+    allow_credentials=True,
+    allow_methods=["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
+    allow_headers=["Authorization", "Content-Type", "X-Session-Token", "X-Officer-Key", "X-Requested-With"],
+    expose_headers=["Retry-After", "Content-Disposition"],
 )
-app.add_middleware(GZipMiddleware, minimum_size=500)
-
-DEFAULT_CANONICAL_BASE = "https://rindristi-fairlend-production.up.railway.app"
 SITE_LASTMOD = "2026-11-12"
 
 SLUG_SEO_META: Dict[str, Dict[str, str]] = {
@@ -396,11 +567,12 @@ async def validation_exception_handler(request: Request, exc: RequestValidationE
 
 @app.exception_handler(Exception)
 async def generic_exception_handler(request: Request, exc: Exception):
+    print(f"[ERROR] Unhandled server exception on {request.url.path}: {exc}")
     return JSONResponse(
         status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
         content={
             "success": False,
-            "error": f"Internal server error: {str(exc)}"
+            "error": "Internal server error. Please try again."
         }
     )
 

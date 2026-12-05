@@ -53,7 +53,7 @@ async def send_otp(
 
     verified_requester = None
     if purpose == "email_change":
-        session_token = _extract_session_token(authorization, x_session_token, None)
+        session_token = _extract_session_token(authorization, x_session_token, request)
         if not session_token:
             return JSONResponse(
                 status_code=status.HTTP_401_UNAUTHORIZED,
@@ -381,9 +381,10 @@ async def signup(payload: SignUpRequest, request: Request):
             content={"success": False, "error": str(val_err)}
         )
     except Exception as e:
+        print(f"[ERROR] Signup failure: {e}")
         return JSONResponse(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            content={"success": False, "error": f"Registration failed: {str(e)}"}
+            content={"success": False, "error": "Unable to complete account registration. Please try again."}
         )
 
 @router.post(
@@ -455,7 +456,10 @@ async def signin(payload: SignInRequest, request: Request):
                     }
                 )
         auth_rate_limiter.reset(client_ip, "signin")
-        return JSONResponse(status_code=status.HTTP_200_OK, content=auth_res)
+        resp = JSONResponse(status_code=status.HTTP_200_OK, content=auth_res)
+        if auth_res.get("token"):
+            _attach_session_cookie(resp, str(auth_res["token"]), request)
+        return resp
     else:
         auth_rate_limiter.record_failure(client_ip, "signin")
         return JSONResponse(status_code=status.HTTP_401_UNAUTHORIZED, content=auth_res)
@@ -570,15 +574,45 @@ async def reset_password(payload: ResetPasswordRequest, request: Request):
             content={"success": False, "error": str(val_err)}
         )
     except Exception as e:
+        print(f"[ERROR] Password reset failure: {e}")
         return JSONResponse(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            content={"success": False, "error": f"Password reset failed: {str(e)}"}
+            content={"success": False, "error": "Unable to reset password right now. Please try again."}
         )
+
+SESSION_COOKIE_NAME = "rindristi_session"
+
+def _is_https_request(request: Optional[Request]) -> bool:
+    if request is None:
+        return False
+    fwd_proto = (request.headers.get("x-forwarded-proto") or "").split(",")[0].strip().lower()
+    return fwd_proto == "https" or str(request.url.scheme).lower() == "https"
+
+def _attach_session_cookie(response: JSONResponse, token: str, request: Optional[Request] = None):
+    if not token:
+        return
+    response.set_cookie(
+        key=SESSION_COOKIE_NAME,
+        value=token,
+        max_age=database.SESSION_IDLE_TIMEOUT_SECONDS,
+        httponly=True,
+        samesite="lax",
+        secure=_is_https_request(request),
+        path="/"
+    )
+
+def _clear_session_cookie(response: JSONResponse, request: Optional[Request] = None):
+    response.delete_cookie(
+        key=SESSION_COOKIE_NAME,
+        path="/",
+        samesite="lax",
+        secure=_is_https_request(request)
+    )
 
 def _extract_session_token(
     authorization: Optional[str] = None,
     x_session_token: Optional[str] = None,
-    token: Optional[str] = None
+    request: Optional[Request] = None
 ) -> str:
     if authorization and authorization.strip():
         raw = authorization.strip()
@@ -587,8 +621,10 @@ def _extract_session_token(
         return raw
     if x_session_token and x_session_token.strip():
         return x_session_token.strip()
-    if token and token.strip():
-        return token.strip()
+    if request is not None:
+        cookie_tok = (request.cookies.get(SESSION_COOKIE_NAME) or "").strip()
+        if cookie_tok:
+            return cookie_tok
     return ""
 
 @router.get(
@@ -596,57 +632,40 @@ def _extract_session_token(
     summary="Verify stored user profile and role state"
 )
 async def verify_session(
-    user_id: Optional[str] = Query(default=None),
-    token: Optional[str] = Query(default=None),
+    request: Request,
     authorization: Optional[str] = Header(default=None, alias="Authorization"),
-    x_session_token: Optional[str] = Header(default=None, alias="X-Session-Token"),
-    x_user_id: Optional[str] = Header(default=None, alias="X-User-Id")
+    x_session_token: Optional[str] = Header(default=None, alias="X-Session-Token")
 ):
-    session_token = _extract_session_token(authorization, x_session_token, token)
-    uid = user_id or x_user_id
-
-    if session_token:
-        verified_user = database.verify_session_token(session_token)
-        if not verified_user:
-            return JSONResponse(
-                status_code=status.HTTP_401_UNAUTHORIZED,
-                content={
-                    "success": False,
-                    "session_expired": True,
-                    "error": "Session expired after 10 minutes of inactivity or revoked. Please sign in again."
-                }
-            )
-        if uid and str(verified_user.get("id", "")) != str(uid).strip():
-            return JSONResponse(
-                status_code=status.HTTP_401_UNAUTHORIZED,
-                content={"success": False, "session_expired": True, "error": "Session identity mismatch."}
-            )
-        return JSONResponse(
-            status_code=status.HTTP_200_OK,
-            content={
-                "success": True,
-                "idle_timeout_seconds": database.SESSION_IDLE_TIMEOUT_SECONDS,
-                "user": verified_user
-            }
-        )
-
-    if not uid:
+    session_token = _extract_session_token(authorization, x_session_token, request)
+    if not session_token:
         return JSONResponse(
             status_code=status.HTTP_401_UNAUTHORIZED,
-            content={"success": False, "error": "No active user identifier provided."}
+            content={"success": False, "session_expired": True, "error": "Authentication session token required."}
         )
 
-    profile = database.get_user_profile(uid)
-    if not profile:
-        return JSONResponse(
-            status_code=status.HTTP_404_NOT_FOUND,
-            content={"success": False, "error": "Session user profile not found."}
+    verified_user = database.verify_session_token(session_token)
+    if not verified_user:
+        resp = JSONResponse(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            content={
+                "success": False,
+                "session_expired": True,
+                "error": "Session expired after 10 minutes of inactivity or revoked. Please sign in again."
+            }
         )
+        _clear_session_cookie(resp, request)
+        return resp
 
-    return JSONResponse(
+    resp = JSONResponse(
         status_code=status.HTTP_200_OK,
-        content={"success": True, "user": profile}
+        content={
+            "success": True,
+            "idle_timeout_seconds": database.SESSION_IDLE_TIMEOUT_SECONDS,
+            "user": verified_user
+        }
     )
+    _attach_session_cookie(resp, session_token, request)
+    return resp
 
 @router.patch(
     "/profile",
@@ -654,10 +673,11 @@ async def verify_session(
 )
 async def update_profile(
     payload: ProfileUpdateRequest,
+    request: Request,
     authorization: Optional[str] = Header(default=None, alias="Authorization"),
     x_session_token: Optional[str] = Header(default=None, alias="X-Session-Token")
 ):
-    session_token = _extract_session_token(authorization, x_session_token, None)
+    session_token = _extract_session_token(authorization, x_session_token, request)
     if not session_token:
         return JSONResponse(
             status_code=status.HTTP_401_UNAUTHORIZED,
@@ -749,16 +769,18 @@ async def update_profile(
             content={"success": False, "error": err_msg}
         )
     except Exception as e:
+        print(f"[ERROR] Profile update failure: {e}")
         return JSONResponse(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            content={"success": False, "error": f"Failed to update profile: {str(e)}"}
+            content={"success": False, "error": "Unable to update profile right now. Please try again."}
         )
 
 def _require_verified_officer_user(
     authorization: Optional[str],
-    x_session_token: Optional[str]
+    x_session_token: Optional[str],
+    request: Optional[Request] = None
 ):
-    session_token = _extract_session_token(authorization, x_session_token, None)
+    session_token = _extract_session_token(authorization, x_session_token, request)
     if not session_token:
         return None, JSONResponse(
             status_code=status.HTTP_401_UNAUTHORIZED,
@@ -786,10 +808,11 @@ def _require_verified_officer_user(
     summary="List all registered portal accounts (Loan Officer only)"
 )
 async def list_registered_users(
+    request: Request,
     authorization: Optional[str] = Header(default=None, alias="Authorization"),
     x_session_token: Optional[str] = Header(default=None, alias="X-Session-Token")
 ):
-    _, err_resp = _require_verified_officer_user(authorization, x_session_token)
+    _, err_resp = _require_verified_officer_user(authorization, x_session_token, request)
     if err_resp is not None:
         return err_resp
     users = database.list_user_profiles()
@@ -805,11 +828,21 @@ async def list_registered_users(
 )
 async def create_registered_user(
     payload: OfficerCreateUserRequest,
+    request: Request,
     authorization: Optional[str] = Header(default=None, alias="Authorization"),
     x_session_token: Optional[str] = Header(default=None, alias="X-Session-Token")
 ):
-    officer_user, err_resp = _require_verified_officer_user(authorization, x_session_token)
+    client_ip = get_client_ip(request)
+    blocked, retry_after = auth_rate_limiter.is_blocked(client_ip, "officer_users_admin")
+    if blocked:
+        return JSONResponse(
+            status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+            headers={"Retry-After": str(retry_after)},
+            content={"success": False, "error": f"Too many account management requests. Wait {retry_after} seconds."}
+        )
+    officer_user, err_resp = _require_verified_officer_user(authorization, x_session_token, request)
     if err_resp is not None:
+        auth_rate_limiter.record_failure(client_ip, "officer_users_admin")
         return err_resp
     actor_name = str(officer_user.get("full_name") or officer_user.get("email") or "Loan Officer")
     try:
@@ -842,9 +875,10 @@ async def create_registered_user(
             content={"success": False, "error": err_msg}
         )
     except Exception as e:
+        print(f"[ERROR] Admin create user failure: {e}")
         return JSONResponse(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            content={"success": False, "error": f"Failed to create user account: {str(e)}"}
+            content={"success": False, "error": "Unable to create user account right now."}
         )
 
 @router.delete(
@@ -853,11 +887,21 @@ async def create_registered_user(
 )
 async def delete_registered_user(
     target_user_id: str,
+    request: Request,
     authorization: Optional[str] = Header(default=None, alias="Authorization"),
     x_session_token: Optional[str] = Header(default=None, alias="X-Session-Token")
 ):
-    officer_user, err_resp = _require_verified_officer_user(authorization, x_session_token)
+    client_ip = get_client_ip(request)
+    blocked, retry_after = auth_rate_limiter.is_blocked(client_ip, "officer_users_admin")
+    if blocked:
+        return JSONResponse(
+            status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+            headers={"Retry-After": str(retry_after)},
+            content={"success": False, "error": f"Too many account management requests. Wait {retry_after} seconds."}
+        )
+    officer_user, err_resp = _require_verified_officer_user(authorization, x_session_token, request)
     if err_resp is not None:
+        auth_rate_limiter.record_failure(client_ip, "officer_users_admin")
         return err_resp
     actor_name = str(officer_user.get("full_name") or officer_user.get("email") or "Loan Officer")
     try:
@@ -891,9 +935,10 @@ async def delete_registered_user(
             content={"success": False, "error": err_msg}
         )
     except Exception as e:
+        print(f"[ERROR] Admin delete user failure: {e}")
         return JSONResponse(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            content={"success": False, "error": f"Failed to delete user account: {str(e)}"}
+            content={"success": False, "error": "Unable to delete user account right now."}
         )
 
 @router.post(
@@ -902,14 +947,16 @@ async def delete_registered_user(
     response_model=BaseMessageResponse
 )
 async def logout(
-    token: Optional[str] = Query(default=None),
+    request: Request,
     authorization: Optional[str] = Header(default=None, alias="Authorization"),
     x_session_token: Optional[str] = Header(default=None, alias="X-Session-Token")
 ):
-    session_token = _extract_session_token(authorization, x_session_token, token)
+    session_token = _extract_session_token(authorization, x_session_token, request)
     if session_token:
         database.revoke_session_token(session_token)
-    return JSONResponse(
+    resp = JSONResponse(
         status_code=status.HTTP_200_OK,
         content={"success": True, "message": "Logged out successfully."}
     )
+    _clear_session_cookie(resp, request)
+    return resp

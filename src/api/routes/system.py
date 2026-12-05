@@ -58,8 +58,7 @@ async def update_system_availability(
     payload: SiteAvailabilityUpdateRequest,
     request: Request,
     authorization: Optional[str] = Header(default=None, alias="Authorization"),
-    x_user_id: Optional[str] = Header(default=None, alias="X-User-Id"),
-    x_user_role: Optional[str] = Header(default=None, alias="X-User-Role"),
+    x_session_token: Optional[str] = Header(default=None, alias="X-Session-Token"),
     x_officer_key: Optional[str] = Header(default=None, alias="X-Officer-Key")
 ):
     client_ip = get_client_ip(request)
@@ -74,16 +73,22 @@ async def update_system_availability(
             }
         )
 
-    actor_uid = x_user_id
-    actor_role = x_user_role
+    actor_uid = None
+    actor_role = None
+    tok = ""
     if authorization and authorization.strip():
-        verified = database.verify_session_token(authorization)
+        raw = authorization.strip()
+        tok = raw[7:].strip() if raw.lower().startswith("bearer ") else raw
+    elif x_session_token and x_session_token.strip():
+        tok = x_session_token.strip()
+    else:
+        tok = (request.cookies.get("rindristi_session") or "").strip()
+
+    if tok:
+        verified = database.verify_session_token(tok)
         if verified:
             actor_uid = str(verified.get("id") or "") or None
             actor_role = str(verified.get("role") or "") or None
-        else:
-            actor_uid = None
-            actor_role = None
 
     key_candidate = payload.officer_key or x_officer_key
     allowed, actor_name = database.is_verified_officer(

@@ -120,17 +120,45 @@ def get_sqlite_backup_bytes() -> bytes:
         except Exception:
             pass
 
-def _hash_password(password: str, salt: Optional[str] = None) -> Tuple[str, str]:
+PBKDF2_ITERATIONS = 600000
+LEGACY_PBKDF2_ITERATIONS = 100000
+PBKDF2_PREFIX = "pbkdf2_sha256"
+
+def _hash_password(password: str, salt: Optional[str] = None, iterations: int = PBKDF2_ITERATIONS) -> Tuple[str, str]:
     if not salt:
         salt = uuid.uuid4().hex
+    safe_iters = max(LEGACY_PBKDF2_ITERATIONS, int(iterations))
     pwd_bytes = password.encode('utf-8')
     salt_bytes = salt.encode('utf-8')
-    key = hashlib.pbkdf2_hmac('sha256', pwd_bytes, salt_bytes, 100000)
-    return key.hex(), salt
+    key = hashlib.pbkdf2_hmac('sha256', pwd_bytes, salt_bytes, safe_iters)
+    return f"{PBKDF2_PREFIX}${safe_iters}${key.hex()}", salt
+
+def _password_needs_rehash(stored_hash: str) -> bool:
+    parts = str(stored_hash or '').split('$')
+    if len(parts) != 3 or parts[0] != PBKDF2_PREFIX:
+        return True
+    try:
+        return int(parts[1]) < PBKDF2_ITERATIONS
+    except (TypeError, ValueError):
+        return True
 
 def _verify_password(password: str, stored_hash: str, salt: str) -> bool:
-    computed_hash, _ = _hash_password(password, salt)
-    return hmac.compare_digest(computed_hash, stored_hash)
+    raw_stored = str(stored_hash or '').strip()
+    if raw_stored.startswith(f"{PBKDF2_PREFIX}$"):
+        parts = raw_stored.split('$')
+        if len(parts) != 3:
+            return False
+        try:
+            iters = int(parts[1])
+        except (TypeError, ValueError):
+            return False
+        if iters < 10000 or iters > 5000000:
+            return False
+        expected_hex = parts[2]
+        computed = hashlib.pbkdf2_hmac('sha256', password.encode('utf-8'), str(salt or '').encode('utf-8'), iters).hex()
+        return hmac.compare_digest(computed, expected_hex)
+    computed_legacy = hashlib.pbkdf2_hmac('sha256', password.encode('utf-8'), str(salt or '').encode('utf-8'), LEGACY_PBKDF2_ITERATIONS).hex()
+    return hmac.compare_digest(computed_legacy, raw_stored)
 
 def _get_configured_officer_key() -> str:
     configured = os.environ.get('OFFICER_REGISTRATION_KEY', '').strip()
@@ -1067,6 +1095,14 @@ def authenticate_user(email: str, password: str) -> Dict[str, Any]:
         record = dict(row)
         if not _verify_password(password, record['password_hash'], record['salt']):
             return {'success': False, 'error': 'Invalid password. Please try again.'}
+
+        if _password_needs_rehash(record['password_hash']):
+            new_hash, new_salt = _hash_password(password)
+            now_rehash = datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+            conn.execute(
+                "UPDATE profiles SET password_hash = ?, salt = ?, updated_at = ? WHERE id = ?",
+                (new_hash, new_salt, now_rehash, record['id'])
+            )
 
         session_token = f"local-session-{uuid.uuid4().hex}"
     _persist_session(session_token, record['id'], record['role'])

@@ -1,5 +1,5 @@
 from typing import List, Dict, Any, Optional, Tuple
-from fastapi import APIRouter, Header, Query, status
+from fastapi import APIRouter, Header, Query, Request, status
 from fastapi.responses import JSONResponse
 
 import database
@@ -10,24 +10,27 @@ from src.api.schemas import AccuracyMetricsResponse
 router = APIRouter(prefix="/api", tags=["Algorithmic Equity & Analytics"])
 
 def _resolve_caller(
+    request: Optional[Request] = None,
     authorization: Optional[str] = None,
-    x_user_id: Optional[str] = None,
-    x_user_role: Optional[str] = None
+    x_session_token: Optional[str] = None
 ) -> Tuple[Optional[str], Optional[str]]:
+    token = ""
     if authorization and authorization.strip():
-        verified = database.verify_session_token(authorization)
+        raw = authorization.strip()
+        token = raw[7:].strip() if raw.lower().startswith("bearer ") else raw
+    elif x_session_token and x_session_token.strip():
+        token = x_session_token.strip()
+    elif request is not None:
+        token = (request.cookies.get("rindristi_session") or "").strip()
+
+    if token:
+        verified = database.verify_session_token(token)
         if not verified:
             return None, None
         uid = str(verified.get("id") or "").strip() or None
         role = str(verified.get("role") or "applicant").strip().lower()
         return uid, role
-    clean_uid = (x_user_id or "").strip() or None
-    clean_role = (x_user_role or "").strip().lower() or None
-    if clean_uid:
-        profile = database.get_user_profile(clean_uid)
-        if profile:
-            return str(profile["id"]), str(profile.get("role") or clean_role or "applicant").strip().lower()
-    return clean_uid, clean_role
+    return None, None
 
 def _offline_guard(x_user_id: Optional[str] = None, x_user_role: Optional[str] = None, officer_key: Optional[str] = None):
     avail = database.get_site_availability()
@@ -48,12 +51,12 @@ def _offline_guard(x_user_id: Optional[str] = None, x_user_role: Optional[str] =
     )
 
 def _require_officer_or_offline(
+    request: Optional[Request] = None,
     authorization: Optional[str] = None,
-    x_user_id: Optional[str] = None,
-    x_user_role: Optional[str] = None,
+    x_session_token: Optional[str] = None,
     x_officer_key: Optional[str] = None
 ):
-    uid, role = _resolve_caller(authorization, x_user_id, x_user_role)
+    uid, role = _resolve_caller(request=request, authorization=authorization, x_session_token=x_session_token)
     guard_resp = _offline_guard(x_user_id=uid, x_user_role=role, officer_key=x_officer_key)
     if guard_resp is not None:
         return guard_resp
@@ -79,13 +82,13 @@ APPLICANTS_DB = load_sample_dataset()
     }
 )
 async def get_fairness_audit(
+    request: Request,
     affirmative: bool = Query(default=False, description="Apply Mission Bharat affirmative rural calibration"),
     authorization: Optional[str] = Header(default=None, alias="Authorization"),
-    x_user_id: Optional[str] = Header(default=None, alias="X-User-Id"),
-    x_user_role: Optional[str] = Header(default=None, alias="X-User-Role"),
+    x_session_token: Optional[str] = Header(default=None, alias="X-Session-Token"),
     x_officer_key: Optional[str] = Header(default=None, alias="X-Officer-Key")
 ):
-    deny = _require_officer_or_offline(authorization, x_user_id, x_user_role, x_officer_key)
+    deny = _require_officer_or_offline(request=request, authorization=authorization, x_session_token=x_session_token, x_officer_key=x_officer_key)
     if deny is not None:
         return deny
     global APPLICANTS_DB
@@ -118,12 +121,12 @@ async def get_fairness_audit(
     }
 )
 async def get_accuracy_metrics(
+    request: Request,
     authorization: Optional[str] = Header(default=None, alias="Authorization"),
-    x_user_id: Optional[str] = Header(default=None, alias="X-User-Id"),
-    x_user_role: Optional[str] = Header(default=None, alias="X-User-Role"),
+    x_session_token: Optional[str] = Header(default=None, alias="X-Session-Token"),
     x_officer_key: Optional[str] = Header(default=None, alias="X-Officer-Key")
 ):
-    deny = _require_officer_or_offline(authorization, x_user_id, x_user_role, x_officer_key)
+    deny = _require_officer_or_offline(request=request, authorization=authorization, x_session_token=x_session_token, x_officer_key=x_officer_key)
     if deny is not None:
         return deny
     model_params = _load_model_parameters()
@@ -163,13 +166,13 @@ async def get_accuracy_metrics(
     }
 )
 async def get_sample_applicants(
+    request: Request,
     limit: int = Query(default=50, ge=1, le=200, description="Maximum records to return"),
     authorization: Optional[str] = Header(default=None, alias="Authorization"),
-    x_user_id: Optional[str] = Header(default=None, alias="X-User-Id"),
-    x_user_role: Optional[str] = Header(default=None, alias="X-User-Role"),
+    x_session_token: Optional[str] = Header(default=None, alias="X-Session-Token"),
     x_officer_key: Optional[str] = Header(default=None, alias="X-Officer-Key")
 ):
-    deny = _require_officer_or_offline(authorization, x_user_id, x_user_role, x_officer_key)
+    deny = _require_officer_or_offline(request=request, authorization=authorization, x_session_token=x_session_token, x_officer_key=x_officer_key)
     if deny is not None:
         return deny
     global APPLICANTS_DB

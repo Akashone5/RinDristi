@@ -425,8 +425,42 @@ def run_tests():
         db_ops.EXPORT_CSV = orig_csv
     print("[OK] Test 19: Officer user management (list, create, self/last-officer guard, delete) verified")
 
+    with tempfile.TemporaryDirectory() as tmpdir_hash:
+        orig_db = db_ops.DB_FILE
+        orig_csv = db_ops.EXPORT_CSV
+        db_ops.DB_FILE = os.path.join(tmpdir_hash, 'test_pbkdf2.db')
+        db_ops.EXPORT_CSV = os.path.join(tmpdir_hash, 'export.csv')
+        try:
+            database.init_db()
+            legacy_pwd = "LegacyUser@2026"
+            reg_leg = database.register_user("Legacy Tester", "legacy.pbkdf2@example.com", "9800000001", legacy_pwd, "applicant")
+            assert reg_leg and reg_leg.get("id")
+            legacy_id = reg_leg["id"]
+            legacy_hash, legacy_salt = db_ops._hash_password(legacy_pwd, iterations=100000)
+            assert legacy_hash.startswith("pbkdf2_sha256$100000$")
+            with db_ops.get_sqlite_conn() as conn:
+                conn.execute(
+                    "UPDATE profiles SET password_hash = ?, salt = ? WHERE id = ?",
+                    (legacy_hash, legacy_salt, legacy_id),
+                )
+                conn.commit()
+            auth_res = database.authenticate_user("legacy.pbkdf2@example.com", legacy_pwd)
+            assert auth_res.get("success") is True
+            with db_ops.get_sqlite_conn() as conn:
+                row = conn.execute("SELECT password_hash, salt FROM profiles WHERE id = ?", (legacy_id,)).fetchone()
+            assert row is not None
+            upgraded_hash = row["password_hash"]
+            assert upgraded_hash.startswith("pbkdf2_sha256$600000$")
+            assert upgraded_hash != legacy_hash
+            assert database.authenticate_user("legacy.pbkdf2@example.com", legacy_pwd).get("success") is True
+            db_ops.checkpoint_db("TRUNCATE")
+        finally:
+            db_ops.DB_FILE = orig_db
+            db_ops.EXPORT_CSV = orig_csv
+    print("[OK] Test 20: PBKDF2-HMAC-SHA256 600,000 iterations & seamless legacy 100k hash upgrade verified")
+
     print("-" * 70)
-    print("ALL 19 SYSTEM VALIDATION SUITES PASSED CLEANLY (100% OPERATIONAL)")
+    print("ALL 20 SYSTEM VALIDATION SUITES PASSED CLEANLY (100% OPERATIONAL)")
     print("=" * 70)
 
 if __name__ == '__main__':

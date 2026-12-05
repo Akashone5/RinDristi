@@ -16,3 +16,17 @@ venv/
 *.db-shm
 *.db-journal
 *.log
+*.bat
+desktop/
+test_backend.py
+test_fastapi.py
+view_db.py
+train_loan_model.ipynb
+scored_loan_predictions_367.csv
+rindristi_loans.db
+rindristi_loan_applications_export.csv
+docker-compose.yml
+Procfile
+render.yaml
+README.md
+supabase_migration.sql
