@@ -72,3 +72,4 @@ RinDristi FairLend evaluates retail loan applications in INR and breaks down app
 ├── requirements-api.txt         Runtime dependencies for the FastAPI server image
 └── requirements.txt             Full workspace Python dependencies
 ```
+                                                                                                                                                  ~Akash_one
